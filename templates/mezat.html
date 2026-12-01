@@ -3,266 +3,603 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Bit Pazarı & Canlı Mezat — KOLAY</title>
+  <title>Bit Pazarı — Canlı Mezat ve İkinci El Pazaryeri</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@500;600;700&family=Hanken+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
   <style>
     :root {
-      --bg: #080d0b;
-      --card: #101915;
-      --card-2: #15211c;
-      --line: #23352d;
-      --txt: #f8fafc;
-      --muted: #9ca3af;
-      --acc: #34d399;
-      --acc-2: #10b981;
-      --warn: #fbbf24;
-      --err: #f87171;
+      --paper: 244 246 244;
+      --surface: 255 255 255;
+      --ink: 23 33 31;
+      --muted: 102 117 113;
+      --line: 217 223 219;
+      --primary: 30 107 99;
+      --primary-fg: 255 255 255;
+      --brass: 154 107 30;
+      --live: 200 64 42;
+      --ok: 28 122 74;
+      --warn: 176 112 16;
     }
-    * { box-sizing: border-box; }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html { color-scheme: light; }
     body {
       margin: 0;
-      padding: 20px;
-      background: var(--bg);
-      color: var(--txt);
-      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background-color: rgb(var(--paper));
+      color: rgb(var(--ink));
+      font-family: 'Hanken Grotesk', system-ui, -apple-system, sans-serif;
+      -webkit-font-smoothing: antialiased;
       line-height: 1.5;
     }
-    .wrap { max-width: 1120px; margin: 0 auto; }
-    .top {
-      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
-      gap: 12px; margin-bottom: 20px; padding-bottom: 14px; border-bottom: 1px solid var(--line);
+    h1, h2, h3 {
+      font-family: 'Bricolage Grotesque', 'Hanken Grotesk', system-ui, sans-serif;
+      letter-spacing: -0.01em;
+      margin: 0;
     }
-    .top h1 { margin: 0; font-size: 1.45rem; }
-    .top p { margin: 2px 0 0; color: var(--muted); font-size: 0.9rem; }
-    .btn {
-      display: inline-block; padding: 9px 14px; border-radius: 8px; border: 1px solid var(--line);
-      background: var(--card-2); color: var(--txt); text-decoration: none; font-weight: 600;
-      font-size: 0.9rem; cursor: pointer;
+    .tnum { font-variant-numeric: tabular-nums; }
+    :focus-visible {
+      outline: 2px solid rgb(var(--primary));
+      outline-offset: 2px;
     }
-    .btn-acc { background: var(--acc); color: #052e16; border-color: var(--acc); }
-    .btn-warn { background: var(--warn); color: #1f1300; border-color: var(--warn); }
-    .alert { padding: 12px 14px; border-radius: 10px; margin-bottom: 16px; font-weight: 500; }
-    .alert-ok { background: rgba(52,211,153,0.14); border: 1px solid var(--acc); color: #a7f3d0; }
-    .alert-err { background: rgba(248,113,113,0.14); border: 1px solid var(--err); color: #fecaca; }
-    .grid { display: grid; grid-template-columns: 1fr 1.35fr; gap: 18px; align-items: start; }
-    @media (max-width: 860px) { .grid { grid-template-columns: 1fr; } }
+
+    @keyframes bump {
+      0% { transform: scale(1); }
+      40% { transform: scale(1.06); }
+      100% { transform: scale(1); }
+    }
+    .bump { animation: bump 0.35s ease-out; }
+    @media (prefers-reduced-motion: reduce) { .bump { animation: none; } }
+
+    .site-header {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      border-bottom: 1px solid rgb(var(--line));
+      background-color: rgb(var(--surface) / 0.95);
+      backdrop-filter: blur(8px);
+    }
+    .header-inner {
+      max-width: 72rem;
+      margin: 0 auto;
+      height: 4rem;
+      padding: 0 1rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1.25rem;
+    }
+    .brand-group { display: flex; align-items: center; gap: 1.5rem; }
+    .brand-link {
+      font-family: 'Bricolage Grotesque', sans-serif;
+      font-size: 1.25rem;
+      font-weight: 700;
+      color: rgb(var(--primary));
+      text-decoration: none;
+    }
+    .nav-links { display: flex; align-items: center; gap: 1.1rem; font-size: 0.875rem; }
+    .nav-links a {
+      color: rgb(var(--ink));
+      text-decoration: none;
+      font-weight: 500;
+    }
+    .nav-links a:hover { color: rgb(var(--primary)); }
+
+    .container { max-width: 72rem; margin: 0 auto; padding: 1.5rem 1rem 3.5rem; }
+    .page-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 0.75rem;
+      margin-bottom: 1.5rem;
+    }
+    .page-head h1 { font-size: 1.5rem; font-weight: 600; }
+    .page-head p { margin: 0.25rem 0 0; font-size: 0.875rem; color: rgb(var(--muted)); max-width: 46rem; }
+
+    .alert {
+      border-radius: 0.5rem;
+      padding: 0.75rem 1rem;
+      font-size: 0.875rem;
+      font-weight: 500;
+      margin-bottom: 1.25rem;
+      border: 1px solid transparent;
+    }
+    .alert-ok { background-color: rgb(var(--ok) / 0.1); color: rgb(var(--ok)); border-color: rgb(var(--ok) / 0.35); }
+    .alert-err { background-color: rgb(var(--live) / 0.1); color: rgb(var(--live)); border-color: rgb(var(--live) / 0.35); }
+
+    .main-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 1.5rem;
+      align-items: start;
+    }
+    @media (min-width: 1024px) {
+      .main-grid { grid-template-columns: 22rem 1fr; }
+    }
+
     .card {
-      background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px;
-      margin-bottom: 16px;
+      border-radius: 0.5rem;
+      border: 1px solid rgb(var(--line));
+      background-color: rgb(var(--surface));
+      padding: 1.25rem;
     }
-    .card h2 { margin: 0 0 12px; font-size: 1.1rem; }
-    label { display: block; font-size: 0.84rem; color: var(--muted); margin: 8px 0 4px; }
-    input, select, textarea {
-      width: 100%; padding: 9px 11px; border-radius: 8px; border: 1px solid var(--line);
-      background: var(--bg); color: var(--txt); font-size: 0.92rem;
-    }
-    textarea { min-height: 68px; resize: vertical; }
-    .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-    .chk { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 0.88rem; color: var(--txt); }
-    .chk input { width: auto; }
+    .card + .card { margin-top: 1rem; }
+
     .badge {
-      display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.76rem; font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      border-radius: 0.25rem;
+      padding: 0.125rem 0.5rem;
+      font-size: 0.75rem;
+      font-weight: 500;
     }
-    .b-live { background: rgba(52,211,153,0.2); color: var(--acc); }
-    .b-end { background: rgba(251,191,36,0.2); color: var(--warn); }
-    .b-unsold { background: rgba(156,163,175,0.2); color: var(--muted); }
-    .price-big { font-size: 1.25rem; font-weight: 800; color: var(--acc); }
-    .meta { font-size: 0.82rem; color: var(--muted); margin: 4px 0 10px; }
-    .bid-box { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
-    .bid-box input { flex: 1; min-width: 120px; }
-    .bid-list { margin-top: 10px; font-size: 0.82rem; color: var(--muted); border-top: 1px solid var(--line); padding-top: 8px; }
-    .bid-item { display: flex; justify-content: space-between; padding: 3px 0; }
-    table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
-    th, td { padding: 8px 6px; border-bottom: 1px solid var(--line); text-align: left; }
-    th { color: var(--muted); font-weight: 600; }
+    .badge-live { background-color: rgb(var(--live) / 0.1); color: rgb(var(--live)); }
+    .badge-primary { background-color: rgb(var(--primary) / 0.1); color: rgb(var(--primary)); }
+    .badge-warn { background-color: rgb(var(--warn) / 0.12); color: rgb(var(--warn)); }
+    .badge-neutral { background-color: rgb(var(--ink) / 0.06); color: rgb(var(--ink)); }
+
+    .form-grid { display: grid; gap: 0.85rem; }
+    .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 0.65rem; }
+    .field { display: grid; gap: 0.35rem; }
+    .field label { font-size: 0.84rem; font-weight: 500; color: rgb(var(--ink)); }
+    .field .hint { font-size: 0.75rem; color: rgb(var(--muted)); }
+
+    .control {
+      width: 100%;
+      height: 2.35rem;
+      border-radius: 0.25rem;
+      border: 1px solid rgb(var(--line));
+      background-color: rgb(var(--surface));
+      color: rgb(var(--ink));
+      padding: 0 0.7rem;
+      font-family: inherit;
+      font-size: 0.875rem;
+    }
+    textarea.control { height: auto; min-height: 4.5rem; padding: 0.5rem 0.7rem; resize: vertical; }
+    .control:focus { border-color: rgb(var(--primary)); }
+
+    .check-row {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      font-size: 0.84rem;
+      color: rgb(var(--ink));
+      cursor: pointer;
+    }
+    .check-row input { width: auto; accent-color: rgb(var(--primary)); }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.4rem;
+      height: 2.35rem;
+      padding: 0 0.9rem;
+      border-radius: 0.25rem;
+      font-family: inherit;
+      font-size: 0.875rem;
+      font-weight: 500;
+      text-decoration: none;
+      cursor: pointer;
+      border: 1px solid transparent;
+      transition: background-color 0.15s ease, border-color 0.15s ease;
+    }
+    .btn-sm { height: 2rem; padding: 0 0.65rem; font-size: 0.8rem; }
+    .btn-primary { background-color: rgb(var(--primary)); color: rgb(var(--primary-fg)); }
+    .btn-primary:hover { background-color: rgb(var(--primary) / 0.9); }
+    .btn-outline { border-color: rgb(var(--line)); background-color: rgb(var(--surface)); color: rgb(var(--ink)); }
+    .btn-outline:hover { background-color: rgb(var(--paper)); }
+    .btn-live { background-color: rgb(var(--live)); color: #fff; }
+    .btn-live:hover { background-color: rgb(var(--live) / 0.9); }
+    .btn-block { width: 100%; }
+
+    .section-title { font-size: 1.15rem; font-weight: 600; margin-bottom: 0.85rem; }
+    .auction-card {
+      border-radius: 0.5rem;
+      border: 1px solid rgb(var(--line));
+      background-color: rgb(var(--surface));
+      padding: 1.25rem;
+      margin-bottom: 1rem;
+    }
+    .auction-card.urgent { border-color: rgb(var(--live)); }
+    .auction-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 0.75rem;
+    }
+    .auction-meta { font-size: 0.8rem; color: rgb(var(--muted)); margin-top: 0.25rem; }
+    .auction-desc { margin: 0.6rem 0 0; font-size: 0.9rem; color: rgb(var(--ink)); }
+
+    .price-countdown-row {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 0.85rem;
+      margin-top: 1rem;
+      padding-top: 0.9rem;
+      border-top: 1px solid rgb(var(--line) / 0.7);
+    }
+    @media (min-width: 640px) {
+      .price-countdown-row { grid-template-columns: 1fr auto; align-items: center; }
+    }
+    .price-val {
+      font-family: 'Bricolage Grotesque', sans-serif;
+      font-size: 1.75rem;
+      font-weight: 700;
+      color: rgb(var(--brass));
+      line-height: 1.15;
+    }
+    .countdown-box { text-align: left; }
+    @media (min-width: 640px) { .countdown-box { text-align: right; } }
+    .countdown-val {
+      font-family: 'Bricolage Grotesque', sans-serif;
+      font-size: 1.35rem;
+      font-weight: 700;
+      color: rgb(var(--ink));
+    }
+    .countdown-val.urgent { color: rgb(var(--live)); }
+
+    .bid-form {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 0.5rem;
+      margin-top: 0.9rem;
+    }
+    @media (min-width: 640px) {
+      .bid-form { grid-template-columns: 1fr 8.5rem auto; }
+    }
+    .quick-row {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 0.45rem;
+      margin-top: 0.5rem;
+    }
+    .buy-now-form {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 0.5rem;
+      margin-top: 0.65rem;
+      padding-top: 0.65rem;
+      border-top: 1px dashed rgb(var(--line));
+    }
+    @media (min-width: 640px) {
+      .buy-now-form { grid-template-columns: 1fr 1fr auto; }
+    }
+
+    .bid-history {
+      margin-top: 0.9rem;
+      padding-top: 0.75rem;
+      border-top: 1px solid rgb(var(--line) / 0.7);
+      font-size: 0.84rem;
+    }
+    .bid-history ul { list-style: none; margin: 0.4rem 0 0; padding: 0; }
+    .bid-history li {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 0.35rem 0;
+      border-bottom: 1px solid rgb(var(--line) / 0.5);
+    }
+    .bid-history li:last-child { border-bottom: none; }
+
+    .table-wrap {
+      overflow-x: auto;
+      border-radius: 0.5rem;
+      border: 1px solid rgb(var(--line));
+      background-color: rgb(var(--surface));
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 0.84rem; text-align: left; }
+    th {
+      background-color: rgb(var(--paper));
+      color: rgb(var(--muted));
+      font-weight: 500;
+      padding: 0.6rem 0.75rem;
+      border-bottom: 1px solid rgb(var(--line));
+    }
+    td {
+      padding: 0.6rem 0.75rem;
+      border-bottom: 1px solid rgb(var(--line) / 0.6);
+      vertical-align: top;
+    }
+    tr:last-child td { border-bottom: none; }
+    .muted { color: rgb(var(--muted)); }
+    .empty-box {
+      border-radius: 0.5rem;
+      border: 1px dashed rgb(var(--line));
+      background-color: rgb(var(--surface));
+      padding: 2rem 1rem;
+      text-align: center;
+      color: rgb(var(--muted));
+    }
   </style>
 </head>
 <body>
-  <div class="wrap">
-    <div class="top">
-      <div>
-        <h1>🔨 Bit Pazarı & Canlı Mezat</h1>
-        <p>Açık artırma, Hemen Al, anti-sniping pey uzatma ve sipariş kayıtları</p>
+  <header class="site-header">
+    <div class="header-inner">
+      <div class="brand-group">
+        <a href="/mezat" class="brand-link">Bit Pazarı</a>
+        <nav class="nav-links" aria-label="Ana menü">
+          <a href="#canli-mezat">Canlı Mezat</a>
+          <a href="#yeni-ilan">İlan / Mezat Aç</a>
+          <a href="#siparisler">Siparişler</a>
+        </nav>
       </div>
-      <a class="btn" href="/">← Ana Sayfa</a>
+      <a href="/" class="btn btn-outline btn-sm">Ana Sayfa</a>
+    </div>
+  </header>
+
+  <main class="container">
+    <div class="page-head">
+      <div>
+        <h1>Bit Pazarı &amp; Canlı Mezat</h1>
+        <p>Antika, koleksiyon ve ikinci el ürünlerde canlı mezat, Hemen Al ve son 10 saniye anti-sniping (+15 sn) teklif akışı.</p>
+      </div>
     </div>
 
-    {% if ok_msg %}<div class="alert alert-ok">{{ ok_msg }}</div>{% endif %}
-    {% if err_msg %}<div class="alert alert-err">{{ err_msg }}</div>{% endif %}
+    {% if ok_msg %}
+      <div role="status" class="alert alert-ok">{{ ok_msg }}</div>
+    {% endif %}
+    {% if err_msg %}
+      <div role="alert" class="alert alert-err">{{ err_msg }}</div>
+    {% endif %}
 
-    <div class="grid">
-      <div>
+    <div class="main-grid">
+      <aside id="yeni-ilan">
         <div class="card">
-          <h2>+ Yeni Mezat Ürünü Aç</h2>
-          <form method="post">
+          <h2 style="font-size: 1.1rem; font-weight: 600; margin-bottom: 0.85rem;">Yeni Mezat / İlan Aç</h2>
+          <form method="post" class="form-grid">
             <input type="hidden" name="action" value="create_auction">
-            <label>Ürün Adı *</label>
-            <input type="text" name="title" required placeholder="Örn: 1970 Pirinç Şamdan">
 
-            <div class="row-2">
-              <div>
-                <label>Durum</label>
-                <select name="condition">
-                  <option value="GOOD">İyi (GOOD)</option>
-                  <option value="LIKE_NEW">Az Kullanılmış (LIKE_NEW)</option>
-                  <option value="NEW">Sıfır (NEW)</option>
-                  <option value="FAIR">Orta (FAIR)</option>
-                  <option value="ANTIQUE">Antika (ANTIQUE)</option>
-                  <option value="FOR_PARTS">Parça / Tamir (FOR_PARTS)</option>
+            <div class="field">
+              <label for="m-title">Ürün adı</label>
+              <input id="m-title" class="control" type="text" name="title" required placeholder="Örn: 1975 bakır sahan takımı">
+            </div>
+
+            <div class="two-col">
+              <div class="field">
+                <label for="m-condition">Kondisyon</label>
+                <select id="m-condition" class="control" name="condition">
+                  <option value="GOOD">İyi</option>
+                  <option value="LIKE_NEW">Az kullanılmış</option>
+                  <option value="NEW">Sıfır</option>
+                  <option value="FAIR">Orta</option>
+                  <option value="ANTIQUE">Antika</option>
+                  <option value="FOR_PARTS">Parça / tamir</option>
                 </select>
               </div>
-              <div>
-                <label>Süre (Saat)</label>
-                <input type="number" name="hours" value="24" min="1" max="720">
+              <div class="field">
+                <label for="m-hours">Süre (saat)</label>
+                <input id="m-hours" class="control tnum" type="number" name="hours" value="24" min="1" max="720">
               </div>
             </div>
 
-            <div class="row-2">
-              <div>
-                <label>Açılış Fiyatı (TL) *</label>
-                <input type="number" step="0.01" name="starting_price" required placeholder="250.00">
+            <div class="two-col">
+              <div class="field">
+                <label for="m-start">Açılış fiyatı (TL)</label>
+                <input id="m-start" class="control tnum" type="number" step="0.01" name="starting_price" required placeholder="250.00">
               </div>
-              <div>
-                <label>Minimum Pey (TL)</label>
-                <input type="number" step="0.01" name="min_increment" value="25.00">
-              </div>
-            </div>
-
-            <div class="row-2">
-              <div>
-                <label>Rezerv Fiyat (Opsiyonel)</label>
-                <input type="number" step="0.01" name="reserve_price" placeholder="500.00">
-              </div>
-              <div>
-                <label>Hemen Al Fiyatı (Opsiyonel)</label>
-                <input type="number" step="0.01" name="buy_now_price" placeholder="1200.00">
+              <div class="field">
+                <label for="m-inc">Minimum pey (TL)</label>
+                <input id="m-inc" class="control tnum" type="number" step="0.01" name="min_increment" value="25.00">
               </div>
             </div>
 
-            <label>Dönem / Köken (Opsiyonel)</label>
-            <input type="text" name="era" placeholder="Örn: 1980'ler İstanbul">
+            <div class="two-col">
+              <div class="field">
+                <label for="m-reserve">Rezerv fiyat (TL)</label>
+                <input id="m-reserve" class="control tnum" type="number" step="0.01" name="reserve_price" placeholder="İsteğe bağlı">
+              </div>
+              <div class="field">
+                <label for="m-buynow">Hemen Al (TL)</label>
+                <input id="m-buynow" class="control tnum" type="number" step="0.01" name="buy_now_price" placeholder="İsteğe bağlı">
+              </div>
+            </div>
 
-            <label>Açıklama</label>
-            <textarea name="description" placeholder="Ürün durumu, ölçü veya detaylar..."></textarea>
+            <div class="field">
+              <label for="m-era">Dönem / köken</label>
+              <input id="m-era" class="control" type="text" name="era" placeholder="Örn: 1980'ler İstanbul">
+            </div>
 
-            <label class="chk">
+            <div class="field">
+              <label for="m-desc">Açıklama</label>
+              <textarea id="m-desc" class="control" name="description" placeholder="Kondisyon notu, ölçü veya detaylar"></textarea>
+            </div>
+
+            <label class="check-row">
               <input type="checkbox" name="is_antique" value="1">
-              Antika / Koleksiyon parçası olarak işaretle
+              <span>Antika / koleksiyon ürünü</span>
             </label>
 
-            <div style="margin-top: 12px;">
-              <button class="btn btn-acc" type="submit" style="width:100%">Mezatı Başlat</button>
-            </div>
+            <button type="submit" class="btn btn-primary btn-block">Mezatı başlat</button>
           </form>
         </div>
 
-        <div class="card">
-          <h2>📦 Oluşan Siparişler ({{ orders|length }})</h2>
+        <div class="card" id="siparisler">
+          <h2 style="font-size: 1.1rem; font-weight: 600; margin-bottom: 0.75rem;">Siparişler ({{ orders|length }})</h2>
           {% if orders %}
-            <table>
-              <thead>
-                <tr>
-                  <th>No</th>
-                  <th>Alıcı</th>
-                  <th>Tutar</th>
-                  <th>Durum</th>
-                </tr>
-              </thead>
-              <tbody>
-                {% for o in orders %}
+            <div class="table-wrap">
+              <table>
+                <thead>
                   <tr>
-                    <td>{{ o.order_number }}</td>
-                    <td>{{ o.buyer_name }}</td>
-                    <td>{{ "%.2f"|format(o.buyer_total|float) }} TL</td>
-                    <td>{{ o.status }}</td>
+                    <th>Sipariş</th>
+                    <th>Alıcı</th>
+                    <th>Tutar</th>
                   </tr>
-                {% endfor %}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {% for o in orders %}
+                    <tr>
+                      <td>
+                        <div class="tnum" style="font-weight: 600;">{{ o.order_number }}</div>
+                        <div class="muted" style="font-size: 0.75rem;">{{ o.status }}</div>
+                      </td>
+                      <td>{{ o.buyer_name }}</td>
+                      <td class="tnum" style="font-weight: 600; color: rgb(var(--brass));">{{ "%.2f"|format(o.buyer_total|float) }} TL</td>
+                    </tr>
+                  {% endfor %}
+                </tbody>
+              </table>
+            </div>
           {% else %}
-            <p class="meta">Henüz sipariş kaydı yok.</p>
+            <p class="muted" style="font-size: 0.85rem; margin: 0;">Henüz tamamlanan veya ödeme bekleyen sipariş yok.</p>
           {% endif %}
         </div>
-      </div>
+      </aside>
 
-      <div>
+      <section id="canli-mezat" aria-label="Canlı mezatlar">
+        <h2 class="section-title">Mezatlar &amp; Canlı Teklif Odası</h2>
+
         {% if auctions %}
           {% for a in auctions %}
-            <div class="card">
-              <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
-                <h2 style="margin:0">{{ a.title }}</h2>
-                {% if a.is_live %}
-                  <span class="badge b-live">CANLI</span>
-                {% elif a.status == 'ENDED_PENDING_PAYMENT' %}
-                  <span class="badge b-end">ÖDEME BEKLİYOR</span>
-                {% else %}
-                  <span class="badge b-unsold">{{ a.status }}</span>
-                {% endif %}
-              </div>
-
-              <div class="meta">
-                Kondisyon: <strong>{{ a.condition }}</strong>
-                {% if a.is_antique %} · <strong>Antika</strong>{% endif %}
-                {% if a.era %} · Dönem: {{ a.era }}{% endif %}
-                · Bitiş: {{ a.ends_str }}
+            <article class="auction-card" data-ends-at="{{ a.ends_at.isoformat() }}" data-is-live="{{ '1' if a.is_live else '0' }}">
+              <div class="auction-top">
+                <div>
+                  <h3 style="font-size: 1.15rem; font-weight: 600;">{{ a.title }}</h3>
+                  <div class="auction-meta">
+                    Durum: <strong>{{ a.condition }}</strong>
+                    {% if a.is_antique %} · <span class="badge badge-primary">Antika</span>{% endif %}
+                    {% if a.era %} · {{ a.era }}{% endif %}
+                    · Bitiş: <span class="tnum">{{ a.ends_str }}</span>
+                  </div>
+                </div>
+                <div>
+                  {% if a.is_live %}
+                    <span class="badge badge-live">Canlı</span>
+                  {% elif a.status == 'ENDED_PENDING_PAYMENT' %}
+                    <span class="badge badge-warn">Ödeme bekleniyor</span>
+                  {% else %}
+                    <span class="badge badge-neutral">{{ a.status }}</span>
+                  {% endif %}
+                </div>
               </div>
 
               {% if a.description %}
-                <p style="margin:6px 0 10px; font-size:0.9rem;">{{ a.description }}</p>
+                <p class="auction-desc">{{ a.description }}</p>
               {% endif %}
 
-              <div>
-                <span class="price-big">{{ "%.2f"|format(a.current_num) }} TL</span>
-                <span class="meta" style="margin-left:8px;">
-                  (Açılış: {{ "%.2f"|format(a.start_num) }} TL · Min Pey: +{{ "%.2f"|format(a.inc_num) }} TL · Teklif: {{ a.bid_count or 0 }})
-                </span>
+              <div class="price-countdown-row">
+                <div>
+                  <div class="muted" style="font-size: 0.78rem;">Güncel fiyat <span style="font-size: 0.72rem;">(KDV dahil)</span></div>
+                  <div class="price-val tnum">{{ "%.2f"|format(a.current_num) }} TL</div>
+                  <div class="auction-meta tnum">
+                    Açılış: {{ "%.2f"|format(a.start_num) }} TL · Min artış: +{{ "%.2f"|format(a.inc_num) }} TL · {{ a.bid_count or 0 }} teklif
+                    {% if a.highest_bidder_name %} · Önde: <strong>{{ a.highest_bidder_name }}</strong>{% endif %}
+                  </div>
+                </div>
+                <div class="countdown-box">
+                  <div class="muted" style="font-size: 0.78rem;">{{ 'Kalan süre' if a.is_live else 'Durum' }}</div>
+                  <div class="countdown-val tnum js-countdown">{{ '00:00:00' if not a.is_live else '--:--:--' }}</div>
+                </div>
               </div>
 
-              {% if a.highest_bidder_name %}
-                <div class="meta">En yüksek teklif: <strong>{{ a.highest_bidder_name }}</strong></div>
-              {% endif %}
-
               {% if a.is_live %}
-                <form method="post" class="bid-box">
+                <form method="post" class="bid-form">
                   <input type="hidden" name="action" value="bid">
                   <input type="hidden" name="auction_id" value="{{ a.id }}">
-                  <input type="text" name="bidder_name" required placeholder="Adın / Takma ad">
-                  <input type="number" step="0.01" name="amount" required min="{{ a.min_next_num }}" value="{{ a.min_next_num }}" placeholder="Teklif (TL)">
-                  <button class="btn btn-acc" type="submit">Teklif Ver</button>
+                  <input class="control" type="text" name="bidder_name" required placeholder="Adınız veya takma ad">
+                  <input class="control tnum js-bid-input" type="number" step="0.01" name="amount" required min="{{ a.min_next_num }}" value="{{ a.min_next_num }}">
+                  <button type="submit" class="btn btn-live">Teklif ver</button>
                 </form>
 
+                <div class="quick-row">
+                  <button type="button" class="btn btn-outline btn-sm tnum js-quick-bid" data-val="{{ '%.2f'|format(a.min_next_num) }}">{{ '%.2f'|format(a.min_next_num) }} TL</button>
+                  <button type="button" class="btn btn-outline btn-sm tnum js-quick-bid" data-val="{{ '%.2f'|format(a.min_next_num + a.inc_num) }}">{{ '%.2f'|format(a.min_next_num + a.inc_num) }} TL</button>
+                  <button type="button" class="btn btn-outline btn-sm tnum js-quick-bid" data-val="{{ '%.2f'|format(a.min_next_num + a.inc_num * 4) }}">{{ '%.2f'|format(a.min_next_num + a.inc_num * 4) }} TL</button>
+                </div>
+
                 {% if a.buy_now_num is not none %}
-                  <form method="post" class="bid-box">
+                  <form method="post" class="buy-now-form">
                     <input type="hidden" name="action" value="buy_now">
                     <input type="hidden" name="auction_id" value="{{ a.id }}">
-                    <input type="text" name="buyer_name" required placeholder="Hemen Al: Ad Soyad">
-                    <input type="text" name="buyer_phone" placeholder="Telefon (opsiyonel)">
-                    <button class="btn btn-warn" type="submit">Hemen Al ({{ "%.2f"|format(a.buy_now_num) }} TL)</button>
+                    <input class="control" type="text" name="buyer_name" required placeholder="Hemen Al için ad soyad">
+                    <input class="control" type="text" name="buyer_phone" placeholder="Telefon (isteğe bağlı)">
+                    <button type="submit" class="btn btn-primary tnum">Hemen Al ({{ "%.2f"|format(a.buy_now_num) }} TL)</button>
                   </form>
                 {% endif %}
               {% elif a.winner_name %}
-                <div class="meta">Kazanan: <strong>{{ a.winner_name }}</strong> — {{ "%.2f"|format((a.final_price or a.current_price)|float) }} TL</div>
+                <p class="auction-desc" style="color: rgb(var(--ok)); font-weight: 500;">
+                  Kazanan: {{ a.winner_name }} · {{ "%.2f"|format((a.final_price or a.current_price)|float) }} TL
+                </p>
               {% endif %}
 
               {% if a.bids %}
-                <div class="bid-list">
-                  {% for b in a.bids[:5] %}
-                    <div class="bid-item">
-                      <span>#{{ b.sequence }} {{ b.bidder_name }}{% if b.caused_extension %} ⏱️{% endif %}</span>
-                      <strong>{{ "%.2f"|format(b.amount|float) }} TL</strong>
-                    </div>
-                  {% endfor %}
+                <div class="bid-history">
+                  <strong style="font-size: 0.82rem; color: rgb(var(--muted));">Son teklifler</strong>
+                  <ul>
+                    {% for b in a.bids[:5] %}
+                      <li>
+                        <span>
+                          <span class="tnum muted">#{{ b.sequence }}</span> {{ b.bidder_name }}
+                          {% if b.caused_extension %}<span class="badge badge-live" style="margin-left: 0.35rem;">+15 sn</span>{% endif %}
+                        </span>
+                        <strong class="tnum">{{ "%.2f"|format(b.amount|float) }} TL</strong>
+                      </li>
+                    {% endfor %}
+                  </ul>
                 </div>
               {% endif %}
-            </div>
+            </article>
           {% endfor %}
         {% else %}
-          <div class="card">
-            <h2>Henüz mezat ilanı yok</h2>
-            <p class="meta">Sol taraftaki formdan ilk mezat ürününü ekleyerek başlayabilirsin.</p>
+          <div class="empty-box">
+            <p style="font-weight: 600; color: rgb(var(--ink)); margin: 0 0 0.25rem;">Henüz mezat bulunmuyor</p>
+            <p style="margin: 0; font-size: 0.85rem;">Sol paneldeki formdan ilk ürünü ekleyip canlı mezatı başlatabilirsin.</p>
           </div>
         {% endif %}
-      </div>
+      </section>
     </div>
-  </div>
+  </main>
+
+  <script>
+    (function () {
+      function pad(n) { return String(n).padStart(2, '0'); }
+      function fmt(ms) {
+        if (ms <= 0) return '00:00:00';
+        const s = Math.floor(ms / 1000);
+        const d = Math.floor(s / 86400);
+        const h = Math.floor((s % 86400) / 3600);
+        const m = Math.floor((s % 3600) / 60);
+        const sec = s % 60;
+        return d > 0 ? `${d}g ${pad(h)}:${pad(m)}:${pad(sec)}` : `${pad(h)}:${pad(m)}:${pad(sec)}`;
+      }
+
+      document.querySelectorAll('.js-quick-bid').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const card = btn.closest('.auction-card');
+          const input = card ? card.querySelector('.js-bid-input') : null;
+          if (input && btn.dataset.val) {
+            input.value = btn.dataset.val;
+            input.focus();
+          }
+        });
+      });
+
+      function updateCountdowns() {
+        const now = Date.now();
+        document.querySelectorAll('.auction-card').forEach((card) => {
+          const el = card.querySelector('.js-countdown');
+          if (!el) return;
+          if (card.dataset.isLive !== '1') {
+            el.textContent = '00:00:00';
+            el.classList.remove('urgent');
+            card.classList.remove('urgent');
+            return;
+          }
+          const endsMs = Date.parse(card.dataset.endsAt || '');
+          if (Number.isNaN(endsMs)) return;
+          const left = endsMs - now;
+          el.textContent = fmt(left);
+          const isUrgent = left > 0 && left <= 10000;
+          el.classList.toggle('urgent', isUrgent);
+          card.classList.toggle('urgent', isUrgent);
+        });
+      }
+
+      updateCountdowns();
+      setInterval(updateCountdowns, 500);
+    })();
+  </script>
 </body>
 </html>
