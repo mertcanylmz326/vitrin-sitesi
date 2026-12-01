@@ -1,0 +1,27 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --paper: 244 246 244;
+  --surface: 255 255 255;
+  --ink: 23 33 31;
+  --muted: 102 117 113;
+  --line: 217 223 219;
+  --primary: 30 107 99;
+  --primary-fg: 255 255 255;
+  --brass: 154 107 30;
+  --live: 200 64 42;
+  --ok: 28 122 74;
+  --warn: 176 112 16;
+}
+
+html { color-scheme: light; }
+body { @apply bg-paper font-sans text-ink antialiased; }
+h1, h2, h3 { @apply font-display; letter-spacing: -0.01em; }
+.tnum { font-variant-numeric: tabular-nums; }
+:focus-visible { outline: 2px solid rgb(var(--primary)); outline-offset: 2px; }
+
+@keyframes bump { 0% { transform: scale(1); } 40% { transform: scale(1.06); } 100% { transform: scale(1); } }
+.bump { animation: bump .35s ease-out; }
+@media (prefers-reduced-motion: reduce) { .bump { animation: none; } }
