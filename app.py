@@ -80,6 +80,8 @@ BASE_DIR = Path(__file__).resolve().parent
 IMAGES_DIR = BASE_DIR / "images"
 MENU_IMAGES_DIR = IMAGES_DIR / "menu"
 LOGO_IMAGES_DIR = IMAGES_DIR / "logos"
+MEZAT_STATIC_DIR = Path(os.environ.get("MEZAT_STATIC_DIR", BASE_DIR / "mezat"))
+MEZAT_UPSTREAM_URL = os.environ.get("MEZAT_UPSTREAM_URL", "").strip().rstrip("/")
 LEGACY_JSON_FILE = BASE_DIR / "tickets.json"
 
 TR_TZ = ZoneInfo("Europe/Istanbul")
@@ -286,14 +288,13 @@ def _legacy_pin_hash(pin_code: str) -> str:
 
 
 def hash_pin(pin_code: str) -> str:
-    # Tuzlu hash (pbkdf2). Sutun genisligi (128) icinde kalir.
     return generate_password_hash(str(pin_code or "").strip(), method="pbkdf2:sha256:200000")
 
 
 def verify_pin(stored: str, pin_code: str) -> bool:
     pin = str(pin_code or "").strip()
     stored = stored or ""
-    if re.fullmatch(r"[0-9a-f]{64}", stored):  # eski (tuzsuz) kayitlar
+    if re.fullmatch(r"[0-9a-f]{64}", stored):
         return hmac.compare_digest(stored, _legacy_pin_hash(pin))
     try:
         return check_password_hash(stored, pin)
@@ -1067,7 +1068,6 @@ KDS_SERVICES = ["🍽️ QR Masa Siparişi", "🔔 Garson Çağır", "💳 Hesap
 
 
 def load_kds_orders(tenant_id, limit=100):
-    """Mutfak ekrani: sadece QR siparis / garson / hesap kayitlari (rezervasyonlar haric)."""
     with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -1563,9 +1563,7 @@ if not SUPERADMIN_ENABLED:
 # ---------------------------------------------------------------------------
 # Guvenlik katmani: CSRF, basliklar, yetki
 # ---------------------------------------------------------------------------
-CSRF_EXEMPT_ENDPOINTS = {"field_agent_ping"}
-# Token zaten formun hemen ardindan varsa tekrar ekleme (form bazli kontrol; sayfa genelinde aramak
-# JS icindeki metinler yuzunden tum formlarin tokensiz kalmasina yol aciyordu).
+CSRF_EXEMPT_ENDPOINTS = {"field_agent_ping", "mezat_root", "mezat_subpath"}
 _FORM_POST_RE = re.compile(
     r"(<form\b[^>]*\bmethod\s*=\s*[\"']?post[\"']?[^>]*>)(?!\s*<input[^>]*name=[\"']csrf_token[\"'])",
     re.IGNORECASE,
@@ -1644,6 +1642,84 @@ def err_413(e):
 @app.errorhandler(429)
 def err_429(e):
     return _simple_page("Çok fazla deneme", "Lütfen birkaç dakika sonra tekrar deneyin.", 429)
+
+
+# ---------------------------------------------------------------------------
+# /mezat entegrasyonu (Next.js / Bit Pazari proxy veya statik sunum)
+# ---------------------------------------------------------------------------
+_MEZAT_HOP_HEADERS = {
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailers", "transfer-encoding", "upgrade", "host", "content-length",
+}
+
+
+def _serve_mezat_static(subpath=""):
+    if not MEZAT_STATIC_DIR.exists() or not MEZAT_STATIC_DIR.is_dir():
+        return None
+    base_resolved = MEZAT_STATIC_DIR.resolve()
+    rel = (subpath or "index.html").strip("/")
+    candidate = (base_resolved / rel).resolve()
+    try:
+        candidate.relative_to(base_resolved)
+    except ValueError:
+        abort(403)
+    if candidate.is_dir():
+        candidate = (candidate / "index.html").resolve()
+    if candidate.is_file():
+        return send_from_directory(candidate.parent, candidate.name)
+    return None
+
+
+def _proxy_mezat(subpath=""):
+    if MEZAT_UPSTREAM_URL:
+        target = f"{MEZAT_UPSTREAM_URL}/mezat/{subpath}" if subpath else f"{MEZAT_UPSTREAM_URL}/mezat"
+        if request.query_string:
+            qs = request.query_string.decode("utf-8", errors="ignore")
+            target = f"{target}?{qs}"
+        headers = {
+            k: v for k, v in request.headers.items()
+            if k.lower() not in _MEZAT_HOP_HEADERS
+        }
+        headers["X-Forwarded-For"] = request.remote_addr or ""
+        headers["X-Forwarded-Proto"] = request.scheme
+        headers["X-Forwarded-Host"] = request.host
+        try:
+            upstream = requests.request(
+                method=request.method,
+                url=target,
+                headers=headers,
+                data=request.get_data(),
+                allow_redirects=False,
+                timeout=20,
+            )
+        except requests.RequestException as exc:
+            app.logger.error("Mezat proxy hatasi: %s", exc)
+            return _simple_page("Mezat servisi ulaşılamıyor", "Mezat uygulamasına şu an bağlanılamıyor.", 502)
+
+        resp_headers = [
+            (k, v) for k, v in upstream.raw.headers.items()
+            if k.lower() not in _MEZAT_HOP_HEADERS
+        ]
+        return Response(upstream.content, status=upstream.status_code, headers=resp_headers)
+
+    static_resp = _serve_mezat_static(subpath)
+    if static_resp is not None:
+        return static_resp
+    return _simple_page(
+        "Mezat modülü yapılandırılmadı",
+        "Next.js / Bit Pazarı servisi için MEZAT_UPSTREAM_URL ortam değişkenini tanımlayın.",
+        503,
+    )
+
+
+@app.route("/mezat", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"], endpoint="mezat_root")
+def mezat_root():
+    return _proxy_mezat("")
+
+
+@app.route("/mezat/<path:subpath>", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"], endpoint="mezat_subpath")
+def mezat_subpath(subpath):
+    return _proxy_mezat(subpath)
 
 
 def tenant_login_required(view_func):
@@ -1848,7 +1924,6 @@ def _apply_reservation_status(tid, res_id, new_status, is_active):
             updated = cur.fetchone()
             if not updated:
                 return jsonify({"ok": False, "error": "Rezervasyon bulunamadi."}), 404
-            # Talep listesindeki durum da senkron kalsin
             if updated.get("ticket_id"):
                 if new_status == "checked_in":
                     cur.execute("UPDATE tickets SET status = 'Tamamlandı' WHERE id = %s AND tenant_id = %s", (updated["ticket_id"], tid))
@@ -1943,7 +2018,6 @@ def api_staff_pin_login(slug):
             if not staff:
                 return jsonify({"ok": False, "error": "Hatali PIN kodu."}), 401
             if re.fullmatch(r"[0-9a-f]{64}", staff["pin_hash"] or ""):
-                # eski tuzsuz kaydi giriste yeni formata yukselt
                 cur.execute("UPDATE tenant_staff SET pin_hash = %s WHERE id = %s", (hash_pin(pin_code), staff["id"]))
 
             session["tenant_role"] = staff["role"]
@@ -2191,7 +2265,6 @@ def notify_iban_payment(slug):
     action_mode = request.form.get("action_mode", "payment").strip()
     is_logged_in = slug in session.get("tenant_auth_slugs", [])
 
-    # Henüz aktif olmamış hesapta modül & paket seçimi panelden yapılabilir
     chosen_module = request.form.get("module_type", "").strip()
     chosen_plan = request.form.get("plan", "").strip()
 
@@ -2204,14 +2277,11 @@ def notify_iban_payment(slug):
             new_plan = chosen_plan
 
     can_edit_plan = (not tenant_usable(tenant)) and is_logged_in
-    # Mevcut masa sayisi / QR eklentisi sadece modul-paket degisirse yeniden hesaplanir;
-    # yenileme bildiriminde (aktif uyelik) ayarlar bozulmaz.
     if can_edit_plan and (new_mod != (tenant.get("module_type") or "genel")):
         default_tables = 8 if new_mod in {"kafe-randevu", "masa-qr"} else (tenant.get("table_count") or 4)
     else:
         default_tables = tenant.get("table_count") or 8
     if can_edit_plan:
-        # Onaylanmamis hesapta eklenti yoktur: QR hakki sadece Pro paketten gelir
         qr_active = (new_plan == "pro")
     else:
         qr_active = bool(tenant.get("qr_addon_active"))
@@ -2326,7 +2396,6 @@ def field_agent_ping(slug):
             )
             existing = cur.fetchone()
             if existing:
-                # GPS gecici olarak yoksa son bilinen konumu silme
                 cur.execute(
                     """UPDATE field_agents SET active_package=%s, target_customer=%s, battery_level=%s, is_charging=%s,
                        latitude=COALESCE(NULLIF(%s, ''), latitude), longitude=COALESCE(NULLIF(%s, ''), longitude),
@@ -2413,7 +2482,6 @@ def tenant_qr_order_page(slug):
     menu_items = get_menu_items(tenant["id"])
 
     if request.method == "POST":
-        # Kafe wifi'sinde tum masalar ayni IP'den gelir: limit IP + masa bazli ve genis tutuldu
         if rate_limited(f"qr:{request.remote_addr}:{slug}:{request.form.get('masa_name', '')[:12]}", 40, 600):
             abort(429)
         action_type = request.form.get("action_type", "siparis").strip()
@@ -2436,10 +2504,8 @@ def tenant_qr_order_page(slug):
         if note:
             parts.append(f"Not: {note}")
         if not parts:
-            # Sepet de not da bos: sahte "siparisiniz alindi" mesaji gosterme
             return redirect(url_for("tenant_qr_order_page", slug=slug, masa=masa_name, err="bos"))
         order_text = " | ".join(parts)
-        # Cift dokunus korumasi: ayni masadan ayni icerik 30 sn icinde tekrar gelirse yeni kayit acma
         if not recent_duplicate(tenant["id"], masa_name, "🍽️ QR Masa Siparişi", 30, message=order_text):
             add_ticket(tenant, masa_name, "", "🍽️ QR Masa Siparişi", order_text)
         return redirect(url_for("tenant_qr_order_page", slug=slug, masa=masa_name, sent="1", stype="siparis"))
@@ -2561,7 +2627,6 @@ def tenant_public(slug):
         try:
             add_ticket(tenant, name, phone, service, message, reservation)
         except SlotTaken:
-            # Cift tiklama: ilk kayit basariliysa kullaniciya hata gosterme
             if recent_duplicate(tenant["id"], name, service, 120):
                 return redirect(url_for("tenant_public", slug=slug, date=selected.isoformat(), sent="1"))
             return fail("taken")
