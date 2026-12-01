@@ -368,12 +368,15 @@ def _acquire():
         try:
             if conn.closed:
                 raise psycopg2.OperationalError("closed")
-            if time.time() - _last_used.get(id(conn), 0) > 30:
-                with conn.cursor() as cur:
-                    cur.execute("SELECT 1")
-                conn.rollback()
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1")
+            conn.rollback()
             return conn
         except psycopg2.Error:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
             pool.putconn(conn, close=True)
     raise psycopg2.OperationalError("Veritabani baglantisi kurulamadi")
 
