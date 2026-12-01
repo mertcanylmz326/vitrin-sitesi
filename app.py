@@ -12,6 +12,7 @@ import threading
 import time
 import uuid
 from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from urllib.parse import quote, urlparse
 from zoneinfo import ZoneInfo
@@ -99,6 +100,7 @@ VALID_MODULES = {
     "genel", "kafe-randevu", "berber-randevu", "masa-qr",
     "mobil-saha", "web-otomasyon", "masaustu-otomasyon",
 }
+VALID_CONDITIONS = {"NEW", "LIKE_NEW", "GOOD", "FAIR", "FOR_PARTS", "ANTIQUE"}
 
 SUPERADMIN_USERNAME = os.environ.get("SUPERADMIN_USERNAME", "").strip()
 SUPERADMIN_PASSWORD = os.environ.get("SUPERADMIN_PASSWORD", "").strip()
@@ -709,6 +711,86 @@ def init_db():
                 CREATE TABLE IF NOT EXISTS bot_report_state (
                     tenant_id INTEGER PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
                     last_report_date DATE NOT NULL
+                )
+                """
+            )
+
+            # Bit Pazari & Mezat tabloları (schema.prisma uyumlu çekirdek yapı)
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS mezat_products (
+                    id SERIAL PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    description TEXT DEFAULT '',
+                    condition TEXT NOT NULL DEFAULT 'GOOD',
+                    listing_type TEXT NOT NULL DEFAULT 'AUCTION',
+                    status TEXT NOT NULL DEFAULT 'ACTIVE',
+                    price NUMERIC(14,2),
+                    stock INTEGER NOT NULL DEFAULT 1,
+                    is_antique BOOLEAN NOT NULL DEFAULT FALSE,
+                    era TEXT DEFAULT '',
+                    created_at TIMESTAMP NOT NULL DEFAULT NOW()
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS mezat_auctions (
+                    id SERIAL PRIMARY KEY,
+                    product_id INTEGER NOT NULL REFERENCES mezat_products(id) ON DELETE CASCADE,
+                    status TEXT NOT NULL DEFAULT 'LIVE',
+                    starting_price NUMERIC(14,2) NOT NULL DEFAULT 100.00,
+                    min_increment NUMERIC(14,2) NOT NULL DEFAULT 10.00,
+                    reserve_price NUMERIC(14,2),
+                    buy_now_price NUMERIC(14,2),
+                    current_price NUMERIC(14,2) NOT NULL DEFAULT 100.00,
+                    highest_bidder_name TEXT DEFAULT '',
+                    bid_count INTEGER NOT NULL DEFAULT 0,
+                    bid_sequence INTEGER NOT NULL DEFAULT 0,
+                    starts_at TIMESTAMP NOT NULL DEFAULT NOW(),
+                    ends_at TIMESTAMP NOT NULL,
+                    anti_sniping_window_sec INTEGER NOT NULL DEFAULT 10,
+                    anti_sniping_extend_sec INTEGER NOT NULL DEFAULT 15,
+                    winner_name TEXT DEFAULT '',
+                    final_price NUMERIC(14,2),
+                    closed_at TIMESTAMP,
+                    created_at TIMESTAMP NOT NULL DEFAULT NOW()
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS mezat_bids (
+                    id SERIAL PRIMARY KEY,
+                    auction_id INTEGER NOT NULL REFERENCES mezat_auctions(id) ON DELETE CASCADE,
+                    bidder_name TEXT NOT NULL,
+                    amount NUMERIC(14,2) NOT NULL,
+                    bid_type TEXT NOT NULL DEFAULT 'MANUAL',
+                    sequence INTEGER NOT NULL,
+                    idempotency_key TEXT NOT NULL,
+                    caused_extension BOOLEAN NOT NULL DEFAULT FALSE,
+                    new_ends_at TIMESTAMP,
+                    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+                    UNIQUE(auction_id, sequence),
+                    UNIQUE(auction_id, idempotency_key)
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS mezat_orders (
+                    id SERIAL PRIMARY KEY,
+                    order_number TEXT UNIQUE NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'AUCTION',
+                    status TEXT NOT NULL DEFAULT 'AWAITING_PAYMENT',
+                    auction_id INTEGER REFERENCES mezat_auctions(id) ON DELETE SET NULL,
+                    product_id INTEGER REFERENCES mezat_products(id) ON DELETE SET NULL,
+                    buyer_name TEXT NOT NULL,
+                    buyer_phone TEXT DEFAULT '',
+                    subtotal NUMERIC(14,2) NOT NULL DEFAULT 0.00,
+                    buyer_total NUMERIC(14,2) NOT NULL DEFAULT 0.00,
+                    seller_earning NUMERIC(14,2) NOT NULL DEFAULT 0.00,
+                    created_at TIMESTAMP NOT NULL DEFAULT NOW()
                 )
                 """
             )
@@ -1645,81 +1727,292 @@ def err_429(e):
 
 
 # ---------------------------------------------------------------------------
-# /mezat entegrasyonu (Next.js / Bit Pazari proxy veya statik sunum)
+# /mezat entegrasyonu (Bit Pazari & Canli Mezat - schema.prisma uyumlu)
 # ---------------------------------------------------------------------------
-_MEZAT_HOP_HEADERS = {
-    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
-    "te", "trailers", "transfer-encoding", "upgrade", "host", "content-length",
-}
-
-
-def _serve_mezat_static(subpath=""):
-    if not MEZAT_STATIC_DIR.exists() or not MEZAT_STATIC_DIR.is_dir():
-        return None
-    base_resolved = MEZAT_STATIC_DIR.resolve()
-    rel = (subpath or "index.html").strip("/")
-    candidate = (base_resolved / rel).resolve()
+def _parse_mezat_decimal(raw_val, default=None):
+    if raw_val is None:
+        return default
+    cleaned = str(raw_val).strip().replace(" ", "").replace(",", ".")
+    if not cleaned:
+        return default
     try:
-        candidate.relative_to(base_resolved)
-    except ValueError:
-        abort(403)
-    if candidate.is_dir():
-        candidate = (candidate / "index.html").resolve()
-    if candidate.is_file():
-        return send_from_directory(candidate.parent, candidate.name)
-    return None
+        return Decimal(cleaned).quantize(Decimal("0.01"))
+    except InvalidOperation:
+        return default
 
 
-def _proxy_mezat(subpath=""):
-    if MEZAT_UPSTREAM_URL:
-        target = f"{MEZAT_UPSTREAM_URL}/mezat/{subpath}" if subpath else f"{MEZAT_UPSTREAM_URL}/mezat"
-        if request.query_string:
-            qs = request.query_string.decode("utf-8", errors="ignore")
-            target = f"{target}?{qs}"
-        headers = {
-            k: v for k, v in request.headers.items()
-            if k.lower() not in _MEZAT_HOP_HEADERS
-        }
-        headers["X-Forwarded-For"] = request.remote_addr or ""
-        headers["X-Forwarded-Proto"] = request.scheme
-        headers["X-Forwarded-Host"] = request.host
-        try:
-            upstream = requests.request(
-                method=request.method,
-                url=target,
-                headers=headers,
-                data=request.get_data(),
-                allow_redirects=False,
-                timeout=20,
+def _sync_mezat_state(cur, now):
+    cur.execute(
+        """
+        SELECT id, product_id, status, starting_price, reserve_price, current_price, highest_bidder_name, ends_at
+          FROM mezat_auctions
+         WHERE status = 'LIVE' AND ends_at <= %s
+         FOR UPDATE
+        """,
+        (now,),
+    )
+    for auc in cur.fetchall():
+        curr = Decimal(str(auc["current_price"]))
+        start = Decimal(str(auc["starting_price"]))
+        reserve = Decimal(str(auc["reserve_price"])) if auc["reserve_price"] is not None else None
+        has_bid = bool(auc["highest_bidder_name"]) and curr > start
+        reserve_ok = True if reserve is None else (curr >= reserve)
+
+        if has_bid and reserve_ok:
+            winner_name = auc["highest_bidder_name"]
+            cur.execute(
+                """
+                UPDATE mezat_auctions
+                   SET status = 'ENDED_PENDING_PAYMENT', winner_name = %s, final_price = %s, closed_at = %s
+                 WHERE id = %s
+                """,
+                (winner_name, curr, now, auc["id"]),
             )
-        except requests.RequestException as exc:
-            app.logger.error("Mezat proxy hatasi: %s", exc)
-            return _simple_page("Mezat servisi ulaşılamıyor", "Mezat uygulamasına şu an bağlanılamıyor.", 502)
+            cur.execute("SELECT id FROM mezat_orders WHERE auction_id = %s", (auc["id"],))
+            if not cur.fetchone():
+                order_no = f"MZT-{now.strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
+                cur.execute(
+                    """
+                    INSERT INTO mezat_orders
+                        (order_number, source, status, auction_id, product_id, buyer_name, subtotal, buyer_total, seller_earning)
+                    VALUES (%s, 'AUCTION', 'AWAITING_PAYMENT', %s, %s, %s, %s, %s, %s)
+                    """,
+                    (order_no, auc["id"], auc["product_id"], winner_name, curr, curr, curr),
+                )
+        else:
+            cur.execute(
+                """
+                UPDATE mezat_auctions
+                   SET status = 'UNSOLD', closed_at = %s
+                 WHERE id = %s
+                """,
+                (now, auc["id"]),
+            )
 
-        resp_headers = [
-            (k, v) for k, v in upstream.raw.headers.items()
-            if k.lower() not in _MEZAT_HOP_HEADERS
-        ]
-        return Response(upstream.content, status=upstream.status_code, headers=resp_headers)
 
-    static_resp = _serve_mezat_static(subpath)
-    if static_resp is not None:
-        return static_resp
-    return _simple_page(
-        "Mezat modülü yapılandırılmadı",
-        "Next.js / Bit Pazarı servisi için MEZAT_UPSTREAM_URL ortam değişkenini tanımlayın.",
-        503,
+@app.route("/mezat", methods=["GET", "POST"], endpoint="mezat_root")
+def mezat_root():
+    now = now_tr()
+    if request.method == "POST":
+        action = (request.form.get("action") or "bid").strip()
+
+        if action == "create_auction":
+            title = clean_text(request.form.get("title"), 140)
+            description = clean_text(request.form.get("description"), 600)
+            condition = (request.form.get("condition") or "GOOD").strip().upper()
+            if condition not in VALID_CONDITIONS:
+                condition = "GOOD"
+            is_antique = bool(request.form.get("is_antique")) or condition == "ANTIQUE"
+            era = clean_text(request.form.get("era"), 80)
+
+            start_price = _parse_mezat_decimal(request.form.get("starting_price"))
+            min_increment = _parse_mezat_decimal(request.form.get("min_increment"), Decimal("10.00"))
+            reserve_price = _parse_mezat_decimal(request.form.get("reserve_price"))
+            buy_now_price = _parse_mezat_decimal(request.form.get("buy_now_price"))
+            hours = safe_int(request.form.get("hours"), 24, 1, 720)
+
+            if not title or start_price is None or start_price <= Decimal("0.00"):
+                return redirect(url_for("mezat_root", err="invalid"))
+            if min_increment is None or min_increment <= Decimal("0.00"):
+                min_increment = Decimal("10.00")
+
+            ends_at = now + timedelta(hours=hours)
+            with get_db() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO mezat_products
+                            (title, description, condition, listing_type, status, price, stock, is_antique, era)
+                        VALUES (%s, %s, %s, 'AUCTION', 'ACTIVE', %s, 1, %s, %s)
+                        RETURNING id
+                        """,
+                        (title, description, condition, buy_now_price or start_price, is_antique, era),
+                    )
+                    prod_id = cur.fetchone()["id"]
+                    cur.execute(
+                        """
+                        INSERT INTO mezat_auctions
+                            (product_id, status, starting_price, min_increment, reserve_price, buy_now_price,
+                             current_price, starts_at, ends_at)
+                        VALUES (%s, 'LIVE', %s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        (prod_id, start_price, min_increment, reserve_price, buy_now_price, start_price, now, ends_at),
+                    )
+            return redirect(url_for("mezat_root", ok="created"))
+
+        if action == "buy_now":
+            auction_id = safe_int(request.form.get("auction_id"), 0, 1, 10**9)
+            buyer_name = clean_text(request.form.get("buyer_name"), 80)
+            buyer_phone = clean_text(request.form.get("buyer_phone"), 30)
+            if not auction_id or not buyer_name:
+                return redirect(url_for("mezat_root", err="invalid"))
+
+            with get_db() as conn:
+                with conn.cursor() as cur:
+                    _sync_mezat_state(cur, now)
+                    cur.execute(
+                        """
+                        SELECT id, product_id, status, buy_now_price, ends_at
+                          FROM mezat_auctions
+                         WHERE id = %s FOR UPDATE
+                        """,
+                        (auction_id,),
+                    )
+                    auc = cur.fetchone()
+                    if not auc or auc["status"] != "LIVE" or auc["ends_at"] <= now or auc["buy_now_price"] is None:
+                        return redirect(url_for("mezat_root", err="no_buy_now"))
+
+                    bn_price = Decimal(str(auc["buy_now_price"]))
+                    order_no = f"MZT-{now.strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
+                    cur.execute(
+                        """
+                        UPDATE mezat_auctions
+                           SET status = 'ENDED_PENDING_PAYMENT', current_price = %s,
+                               highest_bidder_name = %s, winner_name = %s, final_price = %s, closed_at = %s
+                         WHERE id = %s
+                        """,
+                        (bn_price, buyer_name, buyer_name, bn_price, now, auction_id),
+                    )
+                    cur.execute("UPDATE mezat_products SET status = 'SOLD', stock = 0 WHERE id = %s", (auc["product_id"],))
+                    cur.execute(
+                        """
+                        INSERT INTO mezat_orders
+                            (order_number, source, status, auction_id, product_id, buyer_name, buyer_phone,
+                             subtotal, buyer_total, seller_earning)
+                        VALUES (%s, 'BUY_NOW', 'AWAITING_PAYMENT', %s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        (order_no, auction_id, auc["product_id"], buyer_name, buyer_phone, bn_price, bn_price, bn_price),
+                    )
+            return redirect(url_for("mezat_root", ok="bought"))
+
+        auction_id = safe_int(request.form.get("auction_id"), 0, 1, 10**9)
+        bidder_name = clean_text(request.form.get("bidder_name"), 80)
+        amount = _parse_mezat_decimal(request.form.get("amount"))
+        idem_key = clean_text(request.form.get("idempotency_key") or uuid.uuid4().hex, 100)
+
+        if not auction_id or not bidder_name or amount is None or amount <= Decimal("0.00"):
+            return redirect(url_for("mezat_root", err="invalid"))
+
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                _sync_mezat_state(cur, now)
+                cur.execute(
+                    """
+                    SELECT id, status, starting_price, min_increment, current_price,
+                           bid_count, bid_sequence, ends_at,
+                           anti_sniping_window_sec, anti_sniping_extend_sec
+                      FROM mezat_auctions
+                     WHERE id = %s FOR UPDATE
+                    """,
+                    (auction_id,),
+                )
+                auc = cur.fetchone()
+                if not auc or auc["status"] != "LIVE" or auc["ends_at"] <= now:
+                    return redirect(url_for("mezat_root", err="closed"))
+
+                curr_price = Decimal(str(auc["current_price"]))
+                min_inc = Decimal(str(auc["min_increment"]))
+                has_any_bid = int(auc["bid_count"] or 0) > 0
+                min_required = (curr_price + min_inc) if has_any_bid else max(Decimal(str(auc["starting_price"])), curr_price)
+
+                if amount < min_required:
+                    return redirect(url_for("mezat_root", err="low_bid"))
+
+                next_seq = int(auc["bid_sequence"] or 0) + 1
+                rem_sec = (auc["ends_at"] - now).total_seconds()
+                win_sec = int(auc["anti_sniping_window_sec"] or 10)
+                ext_sec = int(auc["anti_sniping_extend_sec"] or 15)
+
+                caused_ext = 0 < rem_sec <= win_sec
+                new_ends = (auc["ends_at"] + timedelta(seconds=ext_sec)) if caused_ext else auc["ends_at"]
+
+                try:
+                    cur.execute(
+                        """
+                        INSERT INTO mezat_bids
+                            (auction_id, bidder_name, amount, bid_type, sequence, idempotency_key, caused_extension, new_ends_at)
+                        VALUES (%s, %s, %s, 'MANUAL', %s, %s, %s, %s)
+                        """,
+                        (auction_id, bidder_name, amount, next_seq, idem_key, caused_ext, new_ends if caused_ext else None),
+                    )
+                except psycopg2.errors.UniqueViolation:
+                    conn.rollback()
+                    return redirect(url_for("mezat_root", ok="bid"))
+
+                cur.execute(
+                    """
+                    UPDATE mezat_auctions
+                       SET current_price = %s,
+                           highest_bidder_name = %s,
+                           bid_count = bid_count + 1,
+                           bid_sequence = %s,
+                           ends_at = %s
+                     WHERE id = %s
+                    """,
+                    (amount, bidder_name, next_seq, new_ends, auction_id),
+                )
+        return redirect(url_for("mezat_root", ok="bid"))
+
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            _sync_mezat_state(cur, now)
+            cur.execute(
+                """
+                SELECT a.*, p.title, p.description, p.condition, p.is_antique, p.era
+                  FROM mezat_auctions a
+                  JOIN mezat_products p ON p.id = a.product_id
+                 ORDER BY a.id DESC LIMIT 50
+                """
+            )
+            auctions = [dict(r) for r in cur.fetchall()]
+            cur.execute("SELECT * FROM mezat_bids ORDER BY id DESC LIMIT 100")
+            bids = [dict(r) for r in cur.fetchall()]
+            cur.execute("SELECT * FROM mezat_orders ORDER BY id DESC LIMIT 20")
+            orders = [dict(r) for r in cur.fetchall()]
+
+    bids_by_auc = {}
+    for b in bids:
+        bids_by_auc.setdefault(b["auction_id"], []).append(b)
+
+    for a in auctions:
+        curr = Decimal(str(a["current_price"]))
+        start = Decimal(str(a["starting_price"]))
+        inc = Decimal(str(a["min_increment"]))
+        has_bid = int(a.get("bid_count") or 0) > 0
+        min_next = (curr + inc) if has_bid else max(start, curr)
+
+        a["current_num"] = float(curr)
+        a["start_num"] = float(start)
+        a["inc_num"] = float(inc)
+        a["min_next_num"] = float(min_next)
+        a["buy_now_num"] = float(Decimal(str(a["buy_now_price"]))) if a.get("buy_now_price") is not None else None
+        a["is_live"] = (a.get("status") == "LIVE") and (a["ends_at"] > now)
+        a["ends_str"] = a["ends_at"].strftime("%d.%m.%Y %H:%M")
+        a["bids"] = bids_by_auc.get(a["id"], [])
+
+    err_map = {
+        "invalid": "Bilgileri kontrol et, eksik veya hatalı alan var.",
+        "low_bid": "Teklifin mevcut fiyat + minimum pey tutarından düşük olamaz.",
+        "closed": "Bu mezat kapanmış veya süresi dolmuş.",
+        "no_buy_now": "Bu ürün için Hemen Al seçeneği aktif değil veya mezat kapandı.",
+    }
+    ok_map = {
+        "created": "Yeni mezat ürünü ve açık artırması açıldı.",
+        "bid": "Teklifin sıra numarasıyla kaydedildi.",
+        "bought": "Hemen Al ile sipariş kaydı oluşturuldu.",
+    }
+    return render_template(
+        "mezat.html",
+        auctions=auctions,
+        orders=orders,
+        err_msg=err_map.get(request.args.get("err", ""), ""),
+        ok_msg=ok_map.get(request.args.get("ok", ""), ""),
     )
 
 
-@app.route("/mezat", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"], endpoint="mezat_root")
-def mezat_root():
-    return _proxy_mezat("")
-
-
-@app.route("/mezat/<path:subpath>", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"], endpoint="mezat_subpath")
+@app.route("/mezat/<path:subpath>", methods=["GET", "POST"], endpoint="mezat_subpath")
 def mezat_subpath(subpath):
-    return _proxy_mezat(subpath)
+    return redirect(url_for("mezat_root"))
 
 
 def tenant_login_required(view_func):
