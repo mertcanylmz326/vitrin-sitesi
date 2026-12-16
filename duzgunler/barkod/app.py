@@ -1,8 +1,7 @@
-import importlib.util
 import os
 from decimal import Decimal
 import requests
-from flask import Flask, jsonify, render_template_string, request
+from flask import jsonify, render_template_string, request
 
 try:
     import psycopg2
@@ -19,10 +18,8 @@ LOGO_API_URL = os.environ.get("LOGO_API_URL", "").strip().rstrip("/")
 LOGO_API_KEY = os.environ.get("LOGO_API_KEY", "").strip()
 SUPABASE_DB_URL = os.environ.get(
     "SUPABASE_DB_URL",
-    "postgresql://postgres.wpthfxzdhwinkamyrpyo:KOLAYV%C4%B0TR%C4%B0NSAAS@aws-1-eu-west-1.pooler.supabase.com:6543/postgres",
-)
-
-app = Flask(__name__)
+    os.environ.get("DATABASE_URL", ""),
+).strip()
 
 MEMORY_QUEUE = []
 
@@ -61,6 +58,8 @@ def num_val(v):
 def get_pg_conn():
     if not HAS_PG:
         raise RuntimeError("psycopg2-binary kurulu değil")
+    if not SUPABASE_DB_URL:
+        raise RuntimeError("SUPABASE_DB_URL veya DATABASE_URL tanımlı değil")
     return psycopg2.connect(SUPABASE_DB_URL, connect_timeout=10)
 
 
@@ -1498,13 +1497,10 @@ refreshAll();
 """
 
 
-@app.route("/duzgunler/barkod")
-@app.route("/duzgunler/barkod/")
 def barkod_page():
     return render_template_string(HTML_PAGE)
 
 
-@app.route("/duzgunler/barkod/api/list", methods=["GET"])
 def api_list():
     source = request.args.get("source", "both").strip().lower()
     q_count = len(MEMORY_QUEUE)
@@ -1535,7 +1531,6 @@ def api_list():
         return jsonify({"ok": False, "error": str(e), "queue_count": q_count})
 
 
-@app.route("/duzgunler/barkod/api/action", methods=["POST"])
 def api_action():
     payload = normalize_payload_code(request.get_json(force=True) or {})
     source = str(payload.get("source", "both")).strip().lower()
@@ -1602,7 +1597,6 @@ def api_action():
     return jsonify({"ok": False, "error": err_msg, "queue_count": q_count})
 
 
-@app.route("/duzgunler/barkod/api/customers", methods=["GET", "POST"])
 def api_customers():
     try:
         if request.method == "POST":
@@ -1612,7 +1606,6 @@ def api_customers():
         return jsonify({"ok": False, "error": str(e)})
 
 
-@app.route("/duzgunler/barkod/api/orders", methods=["GET"])
 def api_orders():
     try:
         data = fetch_orders()
@@ -1622,7 +1615,6 @@ def api_orders():
         return jsonify({"ok": False, "error": str(e)})
 
 
-@app.route("/duzgunler/barkod/api/orders/status", methods=["POST"])
 def api_order_status():
     body = request.get_json(force=True) or {}
     try:
@@ -1631,7 +1623,6 @@ def api_order_status():
         return jsonify({"ok": False, "error": str(e)})
 
 
-@app.route("/duzgunler/barkod/api/finance", methods=["GET", "POST"])
 def api_finance():
     try:
         if request.method == "POST":
@@ -1643,7 +1634,6 @@ def api_finance():
         return jsonify({"ok": False, "error": str(e)})
 
 
-@app.route("/duzgunler/barkod/api/sync", methods=["POST"])
 def api_sync():
     if not MEMORY_QUEUE:
         return jsonify({"ok": True, "synced": 0, "queue_count": 0})
@@ -1687,7 +1677,6 @@ def api_sync():
     return jsonify({"ok": True, "synced": synced, "queue_count": len(remaining)})
 
 
-@app.route("/duzgunler/barkod/api/sync-to-supabase", methods=["POST"])
 def api_sync_to_supabase():
     try:
         s_items = fetch_sheets_items()
@@ -1726,29 +1715,14 @@ def api_sync_to_supabase():
         return jsonify({"ok": False, "error": str(e)})
 
 
-# Eğer ana uygulamanda başka rotalar varsa ve bu dosyayı duzgunler/barkod/app.py olarak tutuyorsan,
-# kök app.py'den şu şekilde bağlayabilirsin:
-_barkod_ext_path = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-    "duzgunler",
-    "barkod",
-    "app.py",
-)
-
-
-def register_barkod_routes(target_app):
-    target_app.add_url_rule("/duzgunler/barkod", endpoint="barkod_page", view_func=barkod_page, methods=["GET"])
-    target_app.add_url_rule("/duzgunler/barkod/", endpoint="barkod_page_slash", view_func=barkod_page, methods=["GET"])
-    target_app.add_url_rule("/duzgunler/barkod/api/list", endpoint="barkod_api_list", view_func=api_list, methods=["GET"])
-    target_app.add_url_rule("/duzgunler/barkod/api/action", endpoint="barkod_api_action", view_func=api_action, methods=["POST"])
-    target_app.add_url_rule("/duzgunler/barkod/api/customers", endpoint="barkod_api_customers", view_func=api_customers, methods=["GET", "POST"])
-    target_app.add_url_rule("/duzgunler/barkod/api/orders", endpoint="barkod_api_orders", view_func=api_orders, methods=["GET"])
-    target_app.add_url_rule("/duzgunler/barkod/api/orders/status", endpoint="barkod_api_order_status", view_func=api_order_status, methods=["POST"])
-    target_app.add_url_rule("/duzgunler/barkod/api/finance", endpoint="barkod_api_finance", view_func=api_finance, methods=["GET", "POST"])
-    target_app.add_url_rule("/duzgunler/barkod/api/sync", endpoint="barkod_api_sync", view_func=api_sync, methods=["POST"])
-    target_app.add_url_rule("/duzgunler/barkod/api/sync-to-supabase", endpoint="barkod_api_sync_to_supabase", view_func=api_sync_to_supabase, methods=["POST"])
-
-
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 5055))
-    app.run(host="0.0.0.0", port=port, debug=False)
+def register_barkod_to_blueprint(bp):
+    bp.add_url_rule("/barkod", endpoint="barkod_page", view_func=barkod_page, methods=["GET"])
+    bp.add_url_rule("/barkod/", endpoint="barkod_page_slash", view_func=barkod_page, methods=["GET"])
+    bp.add_url_rule("/barkod/api/list", endpoint="barkod_api_list", view_func=api_list, methods=["GET"])
+    bp.add_url_rule("/barkod/api/action", endpoint="barkod_api_action", view_func=api_action, methods=["POST"])
+    bp.add_url_rule("/barkod/api/customers", endpoint="barkod_api_customers", view_func=api_customers, methods=["GET", "POST"])
+    bp.add_url_rule("/barkod/api/orders", endpoint="barkod_api_orders", view_func=api_orders, methods=["GET"])
+    bp.add_url_rule("/barkod/api/orders/status", endpoint="barkod_api_order_status", view_func=api_order_status, methods=["POST"])
+    bp.add_url_rule("/barkod/api/finance", endpoint="barkod_api_finance", view_func=api_finance, methods=["GET", "POST"])
+    bp.add_url_rule("/barkod/api/sync", endpoint="barkod_api_sync", view_func=api_sync, methods=["POST"])
+    bp.add_url_rule("/barkod/api/sync-to-supabase", endpoint="barkod_api_sync_to_supabase", view_func=api_sync_to_supabase, methods=["POST"])
