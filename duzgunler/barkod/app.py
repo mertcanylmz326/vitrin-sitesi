@@ -1,3 +1,4 @@
+import importlib.util
 import os
 from decimal import Decimal
 import requests
@@ -1723,6 +1724,29 @@ def api_sync_to_supabase():
             conn.close()
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)})
+
+
+# Eğer ana uygulamanda başka rotalar varsa ve bu dosyayı duzgunler/barkod/app.py olarak tutuyorsan,
+# kök app.py'den şu şekilde bağlayabilirsin:
+_barkod_ext_path = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+    "duzgunler",
+    "barkod",
+    "app.py",
+)
+
+
+def register_barkod_routes(target_app):
+    target_app.add_url_rule("/duzgunler/barkod", endpoint="barkod_page", view_func=barkod_page, methods=["GET"])
+    target_app.add_url_rule("/duzgunler/barkod/", endpoint="barkod_page_slash", view_func=barkod_page, methods=["GET"])
+    target_app.add_url_rule("/duzgunler/barkod/api/list", endpoint="barkod_api_list", view_func=api_list, methods=["GET"])
+    target_app.add_url_rule("/duzgunler/barkod/api/action", endpoint="barkod_api_action", view_func=api_action, methods=["POST"])
+    target_app.add_url_rule("/duzgunler/barkod/api/customers", endpoint="barkod_api_customers", view_func=api_customers, methods=["GET", "POST"])
+    target_app.add_url_rule("/duzgunler/barkod/api/orders", endpoint="barkod_api_orders", view_func=api_orders, methods=["GET"])
+    target_app.add_url_rule("/duzgunler/barkod/api/orders/status", endpoint="barkod_api_order_status", view_func=api_order_status, methods=["POST"])
+    target_app.add_url_rule("/duzgunler/barkod/api/finance", endpoint="barkod_api_finance", view_func=api_finance, methods=["GET", "POST"])
+    target_app.add_url_rule("/duzgunler/barkod/api/sync", endpoint="barkod_api_sync", view_func=api_sync, methods=["POST"])
+    target_app.add_url_rule("/duzgunler/barkod/api/sync-to-supabase", endpoint="barkod_api_sync_to_supabase", view_func=api_sync_to_supabase, methods=["POST"])
 
 
 if __name__ == "__main__":
