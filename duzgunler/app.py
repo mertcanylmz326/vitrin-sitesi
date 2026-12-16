@@ -768,8 +768,14 @@ def siparis_ver():
 
     try:
         bayi_id = int(bayi_id)
+        if bayi_id <= 0:
+            raise ValueError()
     except (TypeError, ValueError):
-        return jsonify({"ok": False, "mesaj": "Geçerli bir bayi seçilmelidir."}), 400
+        return jsonify({
+            "ok": False,
+            "hata_kodu": "INVALID_BAYI_ID",
+            "mesaj": "Geçerli bir bayi seçilmelidir.",
+        }), 400
 
     siparis_no = f"DZG-{random.randint(100000, 999999)}"
 
@@ -782,7 +788,11 @@ def siparis_ver():
         cur.execute("SELECT iskonto_orani, durum FROM b2b_bayiler WHERE id = %s", (bayi_id,))
         bayi_row = cur.fetchone()
         if not bayi_row:
-            return jsonify({"ok": False, "mesaj": "Bayi kaydı bulunamadı."}), 404
+            return jsonify({
+                "ok": False,
+                "hata_kodu": "BAYI_NOT_FOUND",
+                "mesaj": "Bayi kaydı bulunamadı.",
+            }), 404
 
         iskonto = float(bayi_row["iskonto_orani"] or 0)
         carpan = (100.0 - iskonto) / 100.0
@@ -806,13 +816,19 @@ def siparis_ver():
                 urun = cur.fetchone()
                 if not urun:
                     conn.rollback()
-                    return jsonify({"ok": False, "mesaj": f"Ürün bulunamadı (ID: {urun_id})."}), 400
+                    return jsonify({
+                        "ok": False,
+                        "hata_kodu": "PRODUCT_NOT_FOUND",
+                        "mesaj": f"Ürün bulunamadı (ID: {urun_id}).",
+                    }), 400
+
                 mevcut_stok = int(urun["stok_adedi"] or 0)
                 if mevcut_stok < adet:
                     conn.rollback()
                     return jsonify({
                         "ok": False,
-                        "mesaj": f"{urun['urun_adi']} için yeterli stok yok (Stok: {mevcut_stok}).",
+                        "hata_kodu": "INSUFFICIENT_STOCK",
+                        "mesaj": f"{urun['urun_adi']} için yeterli stok yok (Stok: {mevcut_stok}, İstenen: {adet}).",
                     }), 400
 
                 cur.execute(
@@ -838,7 +854,11 @@ def siparis_ver():
                 toplam_tutar = 0.0
             if toplam_tutar <= 0:
                 conn.rollback()
-                return jsonify({"ok": False, "mesaj": "Geçerli bir sepet tutarı veya ürün kalemi gereklidir."}), 400
+                return jsonify({
+                    "ok": False,
+                    "hata_kodu": "EMPTY_ITEMS_OR_TOTAL",
+                    "mesaj": "Geçerli bir sepet tutarı veya ürün kalemi gereklidir.",
+                }), 400
 
         cur.execute("""
             INSERT INTO b2b_siparisler (siparis_no, bayi_id, plasiyer_id, toplam_tutar, durum, notlar)
@@ -871,7 +891,7 @@ def siparis_ver():
     except Exception as e:
         if conn:
             conn.rollback()
-        return jsonify({"ok": False, "mesaj": str(e)}), 500
+        return jsonify({"ok": False, "hata_kodu": "SERVER_ERROR", "mesaj": str(e)}), 500
     finally:
         if cur:
             cur.close()
@@ -1628,6 +1648,7 @@ def admin_araclar_db_yenile():
     init_db()
     flash("Veritabanı tabloları ve varsayılan kayıtlar kontrol edildi / güncellendi.", "success")
     return _admin_redirect("araclar")
+
 
 def _dzg_register_barkod_routes(bp):
     import importlib.util
