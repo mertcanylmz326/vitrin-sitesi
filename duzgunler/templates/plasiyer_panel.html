@@ -244,11 +244,23 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ bayi_id: bayiId, toplam_tutar: net, notlar, kalemler: pSepet })
       });
-      const data = await res.json();
-      alert(data.mesaj || "İşlem tamamlandı.");
-      if (data.ok) {
-        window.location.reload();
+
+      const rawText = await res.text();
+      let data = null;
+      try {
+        data = JSON.parse(rawText);
+      } catch (_) {
+        alert(`Sunucu hatası (HTTP ${res.status}): Beklenmeyen yanıt döndü.`);
+        return;
       }
+
+      if (!res.ok || !data?.ok) {
+        alert(data?.mesaj || `Sipariş kaydedilemedi (HTTP ${res.status}).`);
+        return;
+      }
+
+      alert(data.mesaj || "Sipariş oluşturuldu.");
+      window.location.reload();
     }
   </script>
 </body>
