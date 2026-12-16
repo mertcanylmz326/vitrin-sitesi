@@ -1628,6 +1628,41 @@ def admin_araclar_db_yenile():
     init_db()
     flash("Veritabanı tabloları ve varsayılan kayıtlar kontrol edildi / güncellendi.", "success")
     return _admin_redirect("araclar")
-    
-    from .barkod.app import register_barkod_to_blueprint
-register_barkod_to_blueprint(duzgunler_bp)
+
+    import importlib.util as _dzg_importlib_util
+
+
+def _dzg_register_barkod_routes(bp):
+    barkod_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "barkod", "app.py")
+    if not os.path.exists(barkod_path):
+        return
+    spec = _dzg_importlib_util.spec_from_file_location("dzg_barkod_runtime", barkod_path)
+    mod = _dzg_importlib_util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    if hasattr(mod, "register_barkod_to_blueprint"):
+        mod.register_barkod_to_blueprint(bp)
+        return
+
+    page_fn = getattr(mod, "barkod_page", None) or getattr(mod, "index", None)
+    if callable(page_fn):
+        bp.add_url_rule("/barkod", endpoint="barkod_page", view_func=page_fn, methods=["GET"])
+        bp.add_url_rule("/barkod/", endpoint="barkod_page_slash", view_func=page_fn, methods=["GET"])
+
+    api_map = {
+        "/barkod/api/list": ("barkod_api_list", "api_list", ["GET"]),
+        "/barkod/api/action": ("barkod_api_action", "api_action", ["POST"]),
+        "/barkod/api/customers": ("barkod_api_customers", "api_customers", ["GET", "POST"]),
+        "/barkod/api/orders": ("barkod_api_orders", "api_orders", ["GET"]),
+        "/barkod/api/orders/status": ("barkod_api_order_status", "api_order_status", ["POST"]),
+        "/barkod/api/finance": ("barkod_api_finance", "api_finance", ["GET", "POST"]),
+        "/barkod/api/sync": ("barkod_api_sync", "api_sync", ["POST"]),
+        "/barkod/api/sync-to-supabase": ("barkod_api_sync_to_supabase", "api_sync_to_supabase", ["POST"]),
+    }
+    for rule_path, (ep_name, fn_name, methods) in api_map.items():
+        fn = getattr(mod, fn_name, None)
+        if callable(fn):
+            bp.add_url_rule(rule_path, endpoint=ep_name, view_func=fn, methods=methods)
+
+
+_dzg_register_barkod_routes(duzgunler_bp)
