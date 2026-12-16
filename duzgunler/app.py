@@ -1629,15 +1629,15 @@ def admin_araclar_db_yenile():
     flash("Veritabanı tabloları ve varsayılan kayıtlar kontrol edildi / güncellendi.", "success")
     return _admin_redirect("araclar")
 
-    import importlib.util as _dzg_importlib_util
-
-
 def _dzg_register_barkod_routes(bp):
+    import importlib.util
+    import os
+
     barkod_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "barkod", "app.py")
     if not os.path.exists(barkod_path):
         return
-    spec = _dzg_importlib_util.spec_from_file_location("dzg_barkod_runtime", barkod_path)
-    mod = _dzg_importlib_util.module_from_spec(spec)
+    spec = importlib.util.spec_from_file_location("dzg_barkod_runtime", barkod_path)
+    mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
     if hasattr(mod, "register_barkod_to_blueprint"):
