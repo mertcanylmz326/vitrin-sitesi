@@ -21,10 +21,6 @@ import psycopg2
 import psycopg2.errors
 import psycopg2.pool
 import requests
-from psycopg2.extras import RealDictCursor
-from werkzeug.middleware.proxy_fix import ProxyFix
-from werkzeug.security import check_password_hash, generate_password_hash
-from werkzeug.utils import secure_filename
 from flask import (
     Flask,
     Response,
@@ -38,6 +34,10 @@ from flask import (
     session,
     url_for,
 )
+from psycopg2.extras import RealDictCursor
+from werkzeug.middleware.proxy_fix import ProxyFix
+from werkzeug.security import check_password_hash, generate_password_hash
+from werkzeug.utils import secure_filename
 
 from duzgunler import duzgunler_bp, init_db as init_duzgunler_db
 
@@ -53,16 +53,16 @@ app = Flask(__name__)
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
 
-def _require_env(name):
+def _require_env(name: str) -> str:
     value = os.environ.get(name, "").strip()
     if not value:
         raise RuntimeError(f"{name} ortam degiskeni tanimli degil. Render > Environment kismina ekleyin.")
     return value
 
 
-def _normalize_db_url(url):
+def _normalize_db_url(url: str) -> str:
     if url.startswith("postgres://"):
-        return "postgresql://" + url[len("postgres://"):]
+        return "postgresql://" + url[len("postgres://") :]
     return url
 
 
@@ -316,6 +316,13 @@ def safe_int(value, default, lo=None, hi=None):
     return v
 
 
+def _wants_json_error() -> bool:
+    if request.path.startswith("/api/"):
+        return True
+    accept = request.headers.get("Accept", "")
+    return request.is_json or "application/json" in accept
+
+
 _rl_store = {}
 _rl_lock = threading.Lock()
 
@@ -350,13 +357,16 @@ def _get_pool():
             if _pool is None:
                 host = urlparse(DATABASE_URL).hostname or ""
                 _pool = psycopg2.pool.ThreadedConnectionPool(
-                    1, int(os.environ.get("DB_POOL_MAX", "8")),
+                    1,
+                    int(os.environ.get("DB_POOL_MAX", "8")),
                     dsn=DATABASE_URL,
                     cursor_factory=RealDictCursor,
                     sslmode="require" if "supabase" in host else "prefer",
                     connect_timeout=10,
-                    keepalives=1, keepalives_idle=30,
-                    keepalives_interval=10, keepalives_count=5,
+                    keepalives=1,
+                    keepalives_idle=30,
+                    keepalives_interval=10,
+                    keepalives_count=5,
                 )
     return _pool
 
@@ -718,6 +728,7 @@ def init_db():
                 """
             )
 
+            # Bit Pazari & Mezat tablolari
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS mezat_products (
@@ -809,8 +820,12 @@ def init_db():
                     VALUES (%s,%s,%s,%s,'pro','kafe-randevu',8,%s,%s,FALSE,TRUE,NOW(), NOW() + INTERVAL '3650 days', %s)
                     """,
                     (
-                        "kolay-vitrin", "KOLAY Ana Vitrin", "iletisim@kolayotomasyon.local",
-                        generate_password_hash(pw), WHATSAPP_NUMBER, "Varsayilan aktif vitrin hesabi",
+                        "kolay-vitrin",
+                        "KOLAY Ana Vitrin",
+                        "iletisim@kolayotomasyon.local",
+                        generate_password_hash(pw),
+                        WHATSAPP_NUMBER,
+                        "Varsayilan aktif vitrin hesabi",
                         secrets.token_urlsafe(24),
                     ),
                 )
@@ -844,10 +859,15 @@ def _migrate_legacy(cur):
                 """INSERT INTO tickets (id, tenant_id, name, phone, service, message, status, created_at, created_ts)
                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (id) DO NOTHING""",
                 (
-                    str(item.get("id") or uuid.uuid4().hex[:8]), tid, str(item.get("name", "")).strip(),
-                    str(item.get("phone", "")).strip(), str(item.get("service", "")).strip(),
-                    str(item.get("message", "")).strip(), str(item.get("status") or "Yeni").strip(),
-                    created, now_tr(),
+                    str(item.get("id") or uuid.uuid4().hex[:8]),
+                    tid,
+                    str(item.get("name", "")).strip(),
+                    str(item.get("phone", "")).strip(),
+                    str(item.get("service", "")).strip(),
+                    str(item.get("message", "")).strip(),
+                    str(item.get("status") or "Yeni").strip(),
+                    created,
+                    now_tr(),
                 ),
             )
 
@@ -967,12 +987,19 @@ def create_tenant(
                 RETURNING *
                 """,
                 (
-                    candidate, business_name.strip()[:120], owner_email.strip().lower()[:160],
-                    generate_password_hash(password), chosen_plan, mod, default_tables,
+                    candidate,
+                    business_name.strip()[:120],
+                    owner_email.strip().lower()[:160],
+                    generate_password_hash(password),
+                    chosen_plan,
+                    mod,
+                    default_tables,
                     whatsapp_number.strip()[:30],
                     (company_legal_name or business_name).strip()[:160],
-                    tax_office.strip()[:100], tax_number.strip()[:40],
-                    chosen_plan == "pro", secrets.token_urlsafe(24),
+                    tax_office.strip()[:100],
+                    tax_number.strip()[:40],
+                    chosen_plan == "pro",
+                    secrets.token_urlsafe(24),
                 ),
             )
             return cur.fetchone()
@@ -1010,20 +1037,22 @@ def get_field_agents(tenant_id):
     for r in rows:
         upd = r.get("updated_at")
         age = max(0, int((now - upd).total_seconds())) if upd else 10**9
-        out.append({
-            "id": r["id"],
-            "agent_name": r["agent_name"],
-            "status_text": r["status_text"] or "",
-            "battery_level": r["battery_level"] if r["battery_level"] is not None else -1,
-            "is_charging": bool(r["is_charging"]),
-            "active_package": r["active_package"] or "",
-            "target_customer": r["target_customer"] or "",
-            "latitude": r["latitude"] or "",
-            "longitude": r["longitude"] or "",
-            "updated_str": upd.strftime("%d.%m.%Y %H:%M:%S") if upd else "-",
-            "age_sec": age,
-            "online": age < 150 and not (r["status_text"] or "").startswith("Çevrimdışı"),
-        })
+        out.append(
+            {
+                "id": r["id"],
+                "agent_name": r["agent_name"],
+                "status_text": r["status_text"] or "",
+                "battery_level": r["battery_level"] if r["battery_level"] is not None else -1,
+                "is_charging": bool(r["is_charging"]),
+                "active_package": r["active_package"] or "",
+                "target_customer": r["target_customer"] or "",
+                "latitude": r["latitude"] or "",
+                "longitude": r["longitude"] or "",
+                "updated_str": upd.strftime("%d.%m.%Y %H:%M:%S") if upd else "-",
+                "age_sec": age,
+                "online": age < 150 and not (r["status_text"] or "").startswith("Çevrimdışı"),
+            }
+        )
     return out
 
 
@@ -1142,9 +1171,12 @@ def ticket_stats(tenant_id):
             )
             latest_active = cur.fetchone()
     return {
-        "total": int(row["total"]), "yeni": int(row["yeni"]), "tamam": int(row["tamam"]),
+        "total": int(row["total"]),
+        "yeni": int(row["yeni"]),
+        "tamam": int(row["tamam"]),
         "active": int(row["active"]),
-        "latest": latest, "latest_active_id": latest_active["id"] if latest_active else "",
+        "latest": latest,
+        "latest_active_id": latest_active["id"] if latest_active else "",
     }
 
 
@@ -1216,8 +1248,12 @@ def add_ticket(tenant, name, phone, service, message, reservation=None):
                         """INSERT INTO reservations (tenant_id, ticket_id, kind, res_date, slot, table_no, res_status, duration_minutes, party_size)
                            VALUES (%s,%s,%s,%s,%s,%s,'confirmed',%s,%s)""",
                         (
-                            tenant["id"], ticket_id, reservation["kind"], reservation["res_date"],
-                            reservation["slot"], reservation.get("table_no"),
+                            tenant["id"],
+                            ticket_id,
+                            reservation["kind"],
+                            reservation["res_date"],
+                            reservation["slot"],
+                            reservation.get("table_no"),
                             int(reservation.get("duration_minutes") or 90),
                             int(reservation.get("party_size") or 2),
                         ),
@@ -1225,8 +1261,12 @@ def add_ticket(tenant, name, phone, service, message, reservation=None):
     except psycopg2.errors.UniqueViolation:
         raise SlotTaken()
     ticket = {
-        "id": ticket_id, "name": name, "phone": phone,
-        "service": service, "message": message, "created_at": created_at,
+        "id": ticket_id,
+        "name": name,
+        "phone": phone,
+        "service": service,
+        "message": message,
+        "created_at": created_at,
     }
     run_async(notify_new_ticket, dict(tenant), ticket)
     return ticket_id
@@ -1403,7 +1443,7 @@ def log_webhook_attempt(tenant_id, event_name, target_url, payload, status_code,
                         tenant_id,
                         event_name[:80],
                         target_url,
-                        json.dumps(payload, ensure_ascii=False),
+                        json.dumps(payload, ensure_ascii=False, default=str),
                         int(status_code or 0),
                         bool(success),
                         (snippet or "")[:500],
@@ -1475,7 +1515,9 @@ def send_whatsapp(cfg, to_phone, text):
         return False, "Alıcı telefon yok"
     if cfg.get("wa_template_name"):
         body = {
-            "messaging_product": "whatsapp", "to": to, "type": "template",
+            "messaging_product": "whatsapp",
+            "to": to,
+            "type": "template",
             "template": {"name": cfg["wa_template_name"], "language": {"code": "tr"}},
         }
     else:
@@ -1495,16 +1537,23 @@ def notify_new_ticket(tenant, ticket):
         bot_log(tenant["id"], f"Yeni talep → {info}", "info" if ok else "error")
     if cfg["webhook_url"]:
         wh_payload = {
-            "business": tenant["business_name"], "slug": tenant["slug"], "event": "new_ticket",
-            "ticket_id": ticket["id"], "name": ticket["name"], "phone": ticket["phone"],
-            "service": ticket["service"], "message": ticket["message"],
-            "created_at": ticket["created_at"], "timestamp": now_tr().isoformat(),
+            "business": tenant["business_name"],
+            "slug": tenant["slug"],
+            "event": "new_ticket",
+            "ticket_id": ticket["id"],
+            "name": ticket["name"],
+            "phone": ticket["phone"],
+            "service": ticket["service"],
+            "message": ticket["message"],
+            "created_at": ticket["created_at"],
+            "timestamp": now_tr().isoformat(),
         }
         ok, info = send_webhook(cfg, wh_payload, tenant_id=tenant["id"], event_name="new_ticket")
         bot_log(tenant["id"], f"Yeni talep → {info}", "info" if ok else "error")
     if cfg["wa_auto_reply"] and cfg["wa_api_url"] and cfg["wa_api_token"] and ticket.get("phone"):
         ok, info = send_whatsapp(
-            cfg, ticket["phone"],
+            cfg,
+            ticket["phone"],
             f"Merhaba {ticket['name']}, talebiniz {tenant['business_name']} tarafına ulaştı. En kısa sürede dönüş yapacağız.",
         )
         bot_log(tenant["id"], f"WhatsApp karşılama → {info}", "info" if ok else "error")
@@ -1562,15 +1611,20 @@ def send_report_to_channels(tenant, cfg, text):
     if cfg["tg_bot_token"] and cfg["tg_chat_id"]:
         results.append(send_telegram(cfg, text))
     if cfg["webhook_url"]:
-        results.append(send_webhook(
-            cfg,
-            {
-                "business": tenant["business_name"], "slug": tenant["slug"],
-                "event": "daily_report", "message": text, "timestamp": now_tr().isoformat(),
-            },
-            tenant_id=tenant["id"],
-            event_name="daily_report",
-        ))
+        results.append(
+            send_webhook(
+                cfg,
+                {
+                    "business": tenant["business_name"],
+                    "slug": tenant["slug"],
+                    "event": "daily_report",
+                    "message": text,
+                    "timestamp": now_tr().isoformat(),
+                },
+                tenant_id=tenant["id"],
+                event_name="daily_report",
+            )
+        )
     return results
 
 
@@ -1611,13 +1665,17 @@ def run_due_reports():
 
 
 _scheduler_started = False
+_scheduler_lock = threading.Lock()
 
 
 def start_scheduler():
     global _scheduler_started
-    if _scheduler_started or os.environ.get("ENABLE_SCHEDULER", "1") == "0":
+    if os.environ.get("ENABLE_SCHEDULER", "1") == "0":
         return
-    _scheduler_started = True
+    with _scheduler_lock:
+        if _scheduler_started:
+            return
+        _scheduler_started = True
 
     def loop():
         time.sleep(15)
@@ -1669,12 +1727,18 @@ def inject_csrf_token():
 
 @app.before_request
 def csrf_protect():
-    if request.method in ("POST", "PUT", "PATCH", "DELETE"):
-        if request.endpoint in CSRF_EXEMPT_ENDPOINTS or request.path.startswith("/duzgunler/api/"):
-            return
-        sent = request.form.get("csrf_token") or request.headers.get("X-CSRF-Token", "")
+    if request.method in ("POST", "PUT", "PATCH", "DELETE") and request.endpoint not in CSRF_EXEMPT_ENDPOINTS:
+        json_body = request.get_json(silent=True) if request.is_json else None
+        sent = (
+            request.form.get("csrf_token")
+            or request.headers.get("X-CSRF-Token")
+            or (json_body.get("csrf_token") if isinstance(json_body, dict) else "")
+            or ""
+        )
         expected = session.get("_csrf", "")
-        if not sent or not expected or not hmac.compare_digest(sent.encode("utf-8"), expected.encode("utf-8")):
+        if not sent or not expected or not hmac.compare_digest(str(sent).encode("utf-8"), expected.encode("utf-8")):
+            if _wants_json_error():
+                return jsonify({"ok": False, "error": "Oturum doğrulaması başarısız. Sayfayı yenileyip tekrar deneyin."}), 400
             abort(400, "Oturum doğrulaması başarısız. Sayfayı yenileyip tekrar deneyin.")
 
 
@@ -1707,31 +1771,41 @@ def _simple_page(title, text, code):
 
 @app.errorhandler(400)
 def err_400(e):
+    if _wants_json_error():
+        return jsonify({"ok": False, "error": "İstek doğrulanamadı."}), 400
     return _simple_page("İstek doğrulanamadı", "Oturum süreniz dolmuş olabilir. Sayfayı yenileyip tekrar deneyin.", 400)
 
 
 @app.errorhandler(403)
 def err_403(e):
+    if _wants_json_error():
+        return jsonify({"ok": False, "error": "Erişim yetkiniz bulunmuyor."}), 403
     return _simple_page("Erişim yok", "Bu sayfaya erişim yetkiniz bulunmuyor veya bağlantı anahtarı geçersiz.", 403)
 
 
 @app.errorhandler(404)
 def err_404(e):
+    if _wants_json_error():
+        return jsonify({"ok": False, "error": "Kaynak bulunamadı."}), 404
     return _simple_page("Sayfa bulunamadı", "Aradığınız sayfa mevcut değil.", 404)
 
 
 @app.errorhandler(413)
 def err_413(e):
+    if _wants_json_error():
+        return jsonify({"ok": False, "error": "Dosya boyutu en fazla 4 MB olabilir."}), 413
     return _simple_page("Dosya çok büyük", "Görsel boyutu en fazla 4 MB olabilir.", 413)
 
 
 @app.errorhandler(429)
 def err_429(e):
+    if _wants_json_error():
+        return jsonify({"ok": False, "error": "Çok fazla deneme. Lütfen birkaç dakika sonra tekrar deneyin."}), 429
     return _simple_page("Çok fazla deneme", "Lütfen birkaç dakika sonra tekrar deneyin.", 429)
 
 
 # ---------------------------------------------------------------------------
-# /mezat entegrasyonu (Bit Pazari & Canli Mezat - schema.prisma uyumlu)
+# /mezat entegrasyonu (Bit Pazari & Canli Mezat)
 # ---------------------------------------------------------------------------
 def _parse_mezat_decimal(raw_val, default=None):
     if raw_val is None:
@@ -2085,8 +2159,12 @@ def render_pending(tenant, notified=False):
         services=SERVICES_DATA,
         notified=notified or request.args.get("notified") == "1",
         saved_mod=request.args.get("saved_mod") == "1",
-        iban_holder=IBAN_HOLDER, iban_bank=IBAN_BANK, iban_number=IBAN_NUMBER,
-        price_starter=PLAN_PRICE_STARTER, price_pro=PLAN_PRICE_PRO, qr_addon_price=QR_ADDON_PRICE,
+        iban_holder=IBAN_HOLDER,
+        iban_bank=IBAN_BANK,
+        iban_number=IBAN_NUMBER,
+        price_starter=PLAN_PRICE_STARTER,
+        price_pro=PLAN_PRICE_PRO,
+        qr_addon_price=QR_ADDON_PRICE,
         wa_number=WHATSAPP_NUMBER,
     )
 
@@ -2180,14 +2258,16 @@ def api_check_reservation_availability(slug):
                 if t_num is None or t_num not in busy_table_nos:
                     available_tables.append(t)
 
-            return jsonify({
-                "ok": True,
-                "date": date_str,
-                "time": time_str,
-                "party_size": party_size,
-                "available_tables": available_tables,
-                "recommended_table": available_tables[0]["table_name"] if available_tables else None,
-            })
+            return jsonify(
+                {
+                    "ok": True,
+                    "date": date_str,
+                    "time": time_str,
+                    "party_size": party_size,
+                    "available_tables": available_tables,
+                    "recommended_table": available_tables[0]["table_name"] if available_tables else None,
+                }
+            )
 
 
 @app.post("/api/tenant/<slug>/reservations/<int:res_id>/status")
@@ -2223,11 +2303,20 @@ def _apply_reservation_status(tid, res_id, new_status, is_active):
                 return jsonify({"ok": False, "error": "Rezervasyon bulunamadi."}), 404
             if updated.get("ticket_id"):
                 if new_status == "checked_in":
-                    cur.execute("UPDATE tickets SET status = 'Tamamlandı' WHERE id = %s AND tenant_id = %s", (updated["ticket_id"], tid))
+                    cur.execute(
+                        "UPDATE tickets SET status = 'Tamamlandı' WHERE id = %s AND tenant_id = %s",
+                        (updated["ticket_id"], tid),
+                    )
                 elif new_status in {"cancelled", "no_show"}:
-                    cur.execute("UPDATE tickets SET status = 'İptal' WHERE id = %s AND tenant_id = %s", (updated["ticket_id"], tid))
+                    cur.execute(
+                        "UPDATE tickets SET status = 'İptal' WHERE id = %s AND tenant_id = %s",
+                        (updated["ticket_id"], tid),
+                    )
                 elif new_status == "confirmed":
-                    cur.execute("UPDATE tickets SET status = 'Yeni' WHERE id = %s AND tenant_id = %s AND status = 'İptal'", (updated["ticket_id"], tid))
+                    cur.execute(
+                        "UPDATE tickets SET status = 'Yeni' WHERE id = %s AND tenant_id = %s AND status = 'İptal'",
+                        (updated["ticket_id"], tid),
+                    )
 
             table_no = updated.get("table_no")
             if table_no is not None:
@@ -2319,11 +2408,13 @@ def api_staff_pin_login(slug):
 
             session["tenant_role"] = staff["role"]
             session["tenant_staff_name"] = staff["staff_name"]
-            return jsonify({
-                "ok": True,
-                "staff_name": staff["staff_name"],
-                "role": staff["role"],
-            })
+            return jsonify(
+                {
+                    "ok": True,
+                    "staff_name": staff["staff_name"],
+                    "role": staff["role"],
+                }
+            )
 
 
 @app.get("/api/tenant/<slug>/webhooks/logs")
@@ -2371,7 +2462,10 @@ def api_retry_webhook_log(slug, log_id):
 
     payload_data = orig["payload_json"]
     if isinstance(payload_data, str):
-        payload_data = json.loads(payload_data or "{}")
+        try:
+            payload_data = json.loads(payload_data or "{}")
+        except Exception:
+            payload_data = {}
 
     next_attempt = int(orig.get("attempt_count") or 1) + 1
     cfg = {"webhook_url": orig["target_url"]}
@@ -2461,10 +2555,16 @@ def index():
         created_tenant = get_tenant_by_slug(created_slug)
     return render_template(
         "index.html",
-        services=SERVICES_DATA, wa_number=WHATSAPP_NUMBER,
-        iban_holder=IBAN_HOLDER, iban_bank=IBAN_BANK, iban_number=IBAN_NUMBER,
-        price_starter=PLAN_PRICE_STARTER, price_pro=PLAN_PRICE_PRO, qr_addon_price=QR_ADDON_PRICE,
-        created_tenant=created_tenant, saas_error=request.args.get("err", "").strip()[:200] or None,
+        services=SERVICES_DATA,
+        wa_number=WHATSAPP_NUMBER,
+        iban_holder=IBAN_HOLDER,
+        iban_bank=IBAN_BANK,
+        iban_number=IBAN_NUMBER,
+        price_starter=PLAN_PRICE_STARTER,
+        price_pro=PLAN_PRICE_PRO,
+        qr_addon_price=QR_ADDON_PRICE,
+        created_tenant=created_tenant,
+        saas_error=request.args.get("err", "").strip()[:200] or None,
     )
 
 
@@ -2579,7 +2679,7 @@ def notify_iban_payment(slug):
     else:
         default_tables = tenant.get("table_count") or 8
     if can_edit_plan:
-        qr_active = (new_plan == "pro")
+        qr_active = new_plan == "pro"
     else:
         qr_active = bool(tenant.get("qr_addon_active"))
 
@@ -2619,8 +2719,11 @@ def kitchen_kds_screen(slug):
     active_orders = load_kds_orders(tenant["id"])
     count, sig = kds_stats(tenant["id"])
     return render_template(
-        "kitchen_kds.html", tenant=tenant, active_orders=active_orders,
-        k=request.args.get("k", ""), sig=sig,
+        "kitchen_kds.html",
+        tenant=tenant,
+        active_orders=active_orders,
+        k=request.args.get("k", ""),
+        sig=sig,
     )
 
 
@@ -2698,8 +2801,15 @@ def field_agent_ping(slug):
                        latitude=COALESCE(NULLIF(%s, ''), latitude), longitude=COALESCE(NULLIF(%s, ''), longitude),
                        status_text=%s, updated_at=%s WHERE id=%s""",
                     (
-                        active_package, target_customer, battery_level, is_charging,
-                        lat, lng, status_text, now, existing["id"],
+                        active_package,
+                        target_customer,
+                        battery_level,
+                        is_charging,
+                        lat,
+                        lng,
+                        status_text,
+                        now,
+                        existing["id"],
                     ),
                 )
             else:
@@ -2708,8 +2818,16 @@ def field_agent_ping(slug):
                        battery_level, is_charging, latitude, longitude, status_text, updated_at)
                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                     (
-                        tenant["id"], agent_name, active_package, target_customer,
-                        battery_level, is_charging, lat, lng, status_text, now,
+                        tenant["id"],
+                        agent_name,
+                        active_package,
+                        target_customer,
+                        battery_level,
+                        is_charging,
+                        lat,
+                        lng,
+                        status_text,
+                        now,
                     ),
                 )
     return jsonify({"ok": True})
@@ -2823,8 +2941,13 @@ def tenant_qr_order_page(slug):
             sent_msg = f"🍽️ {label} için siparişiniz alındı ve hazırlanmaya başlandı!"
 
     return render_template(
-        "tenant_qr_order.html", tenant=tenant, menu_items=menu_items,
-        preselected_masa=preselected_masa, sent=bool(sent_msg), sent_msg=sent_msg, err_msg=err_msg,
+        "tenant_qr_order.html",
+        tenant=tenant,
+        menu_items=menu_items,
+        preselected_masa=preselected_masa,
+        sent=bool(sent_msg),
+        sent_msg=sent_msg,
+        err_msg=err_msg,
     )
 
 
@@ -2853,7 +2976,8 @@ def tenant_public(slug):
         masa_param = request.args.get("masa", "").strip()
         return redirect(
             url_for("tenant_qr_order_page", slug=slug, masa=masa_param)
-            if masa_param else url_for("tenant_qr_order_page", slug=slug)
+            if masa_param
+            else url_for("tenant_qr_order_page", slug=slug)
         )
 
     today = today_tr()
@@ -2881,8 +3005,11 @@ def tenant_public(slug):
             res_date = parse_date(request.form.get("res_date"))
             slot_time = request.form.get("slot_time", "").strip()
             if (
-                not res_date or res_date < today or res_date > max_date
-                or slot_time not in TIME_SLOTS or slot_time in past_slots_for(res_date)
+                not res_date
+                or res_date < today
+                or res_date > max_date
+                or slot_time not in TIME_SLOTS
+                or slot_time in past_slots_for(res_date)
             ):
                 return fail("invalid")
             selected = res_date
@@ -2906,8 +3033,11 @@ def tenant_public(slug):
                     parts.append(f"Not: {raw_message}")
                 message = " | ".join(parts)
                 reservation = {
-                    "kind": "table", "res_date": res_date, "slot": slot_time,
-                    "table_no": table_no, "party_size": party_size,
+                    "kind": "table",
+                    "res_date": res_date,
+                    "slot": slot_time,
+                    "table_no": table_no,
+                    "party_size": party_size,
                 }
             else:
                 service = f"{raw_service or 'Salon Randevu'} ({res_date.isoformat()} {slot_time})"
@@ -2943,10 +3073,17 @@ def tenant_public(slug):
 
     return render_template(
         "tenant_public.html",
-        tenant=tenant, services=SERVICES_DATA, mod_label=mod_label,
-        selected_date=selected.isoformat(), min_date=today.isoformat(), max_date=max_date.isoformat(),
-        slot_options=slot_options, barber_slots=barber_slots, menu_items=menu_items,
-        sent=request.args.get("sent") == "1", err_msg=ERR_MESSAGES.get(request.args.get("err", ""), ""),
+        tenant=tenant,
+        services=SERVICES_DATA,
+        mod_label=mod_label,
+        selected_date=selected.isoformat(),
+        min_date=today.isoformat(),
+        max_date=max_date.isoformat(),
+        slot_options=slot_options,
+        barber_slots=barber_slots,
+        menu_items=menu_items,
+        sent=request.args.get("sent") == "1",
+        err_msg=ERR_MESSAGES.get(request.args.get("err", ""), ""),
     )
 
 
@@ -3028,18 +3165,29 @@ def tenant_panel(slug):
                 (tid,),
             )
             reservations = [
-                dict(r, res_date=r["res_date"].isoformat() if hasattr(r.get("res_date"), "isoformat") else str(r.get("res_date") or ""))
+                dict(
+                    r,
+                    res_date=r["res_date"].isoformat()
+                    if hasattr(r.get("res_date"), "isoformat")
+                    else str(r.get("res_date") or ""),
+                )
                 for r in cur.fetchall()
             ]
 
     nav_count = 4 if show_menu_tab else (3 if mod_type in {"mobil-saha", "web-otomasyon", "masaustu-otomasyon"} else 2)
     return render_template(
         "tenant_panel.html",
-        tenant=tenant, mod_label=MODULE_LABELS.get(mod_type, MODULE_LABELS["genel"]),
-        show_menu_tab=show_menu_tab, qr_unlocked=qr_unlocked, qr_addon_price=QR_ADDON_PRICE,
-        iban_holder=IBAN_HOLDER, iban_bank=IBAN_BANK, iban_number=IBAN_NUMBER,
+        tenant=tenant,
+        mod_label=MODULE_LABELS.get(mod_type, MODULE_LABELS["genel"]),
+        show_menu_tab=show_menu_tab,
+        qr_unlocked=qr_unlocked,
+        qr_addon_price=QR_ADDON_PRICE,
+        iban_holder=IBAN_HOLDER,
+        iban_bank=IBAN_BANK,
+        iban_number=IBAN_NUMBER,
         addon_notified=request.args.get("addon_notified") == "1",
-        bot_saved=request.args.get("bot_saved", "")[:300], start_tab=request.args.get("tab", ""),
+        bot_saved=request.args.get("bot_saved", "")[:300],
+        start_tab=request.args.get("tab", ""),
         selected_date=today_tr().isoformat(),
         reservations=reservations,
         menu_items=get_menu_items(tid) if show_menu_tab else [],
@@ -3047,10 +3195,18 @@ def tenant_panel(slug):
         kds_url=url_for("kitchen_kds_screen", slug=slug, k=token, _external=True),
         saha_url=url_for("field_agent_terminal", slug=slug, k=token, _external=True),
         agents=get_field_agents(tid) if mod_type == "mobil-saha" else [],
-        bot_cfg=bot_cfg, bot_logs=get_bot_logs(tid) if mod_type == "web-otomasyon" else [],
-        pos_products=pos_products, pos_total_sold=pos_total_sold, pos_total_revenue=pos_total_revenue, pos_sales=pos_sales,
-        nav_count=nav_count, tickets=tickets, total_count=stats["total"],
-        yeni_count=stats["yeni"], tamam_count=stats["tamam"], latest_id=stats["latest"]["id"] if stats["latest"] else "",
+        bot_cfg=bot_cfg,
+        bot_logs=get_bot_logs(tid) if mod_type == "web-otomasyon" else [],
+        pos_products=pos_products,
+        pos_total_sold=pos_total_sold,
+        pos_total_revenue=pos_total_revenue,
+        pos_sales=pos_sales,
+        nav_count=nav_count,
+        tickets=tickets,
+        total_count=stats["total"],
+        yeni_count=stats["yeni"],
+        tamam_count=stats["tamam"],
+        latest_id=stats["latest"]["id"] if stats["latest"] else "",
     )
 
 
@@ -3060,7 +3216,11 @@ def tenant_regen_token(slug):
     with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute("UPDATE tenants SET access_token = %s WHERE id = %s", (secrets.token_urlsafe(24), g.tenant["id"]))
-    return back_to_panel(slug, "Mutfak/saha erişim anahtarı yenilendi. Eski linkler artık çalışmaz, yeni linkleri cihazlara dağıtın.", "pane-settings")
+    return back_to_panel(
+        slug,
+        "Mutfak/saha erişim anahtarı yenilendi. Eski linkler artık çalışmaz, yeni linkleri cihazlara dağıtın.",
+        "pane-settings",
+    )
 
 
 @app.route("/i/<slug>/panel/qr-addon-request", methods=["POST"])
@@ -3105,10 +3265,16 @@ def tenant_save_bot_config(slug):
     cfg = {
         "wa_api_url": url_field("wa_api_url", "WhatsApp API URL"),
         "wa_api_token": secret_field("wa_api_token"),
-        "wa_template_name": clean_text(request.form.get("wa_template_name"), 80) if "wa_template_name" in request.form else old.get("wa_template_name", ""),
-        "wa_auto_reply": bool(request.form.get("wa_auto_reply")) if "wa_template_name" in request.form else old.get("wa_auto_reply", False),
+        "wa_template_name": clean_text(request.form.get("wa_template_name"), 80)
+        if "wa_template_name" in request.form
+        else old.get("wa_template_name", ""),
+        "wa_auto_reply": bool(request.form.get("wa_auto_reply"))
+        if "wa_template_name" in request.form
+        else old.get("wa_auto_reply", False),
         "tg_bot_token": secret_field("tg_bot_token"),
-        "tg_chat_id": clean_text(request.form.get("tg_chat_id"), 60) if "tg_chat_id" in request.form else old.get("tg_chat_id", ""),
+        "tg_chat_id": clean_text(request.form.get("tg_chat_id"), 60)
+        if "tg_chat_id" in request.form
+        else old.get("tg_chat_id", ""),
         "tg_notify_enabled": bool(request.form.get("tg_notify_enabled")),
         "scraper_url": url_field("scraper_url", "Veri çekme URL"),
         "webhook_url": url_field("webhook_url", "Webhook URL"),
@@ -3270,7 +3436,9 @@ def tenant_qr_print(slug):
 def tenant_update_settings(slug):
     tenant = g.tenant
     wa_num = clean_text(request.form.get("whatsapp_number"), 30)
-    legal_name = clean_text(request.form.get("company_legal_name") or tenant.get("company_legal_name") or tenant.get("business_name"), 160)
+    legal_name = clean_text(
+        request.form.get("company_legal_name") or tenant.get("company_legal_name") or tenant.get("business_name"), 160
+    )
     tax_office = clean_text(request.form.get("tax_office") or tenant.get("tax_office"), 100)
     tax_number = clean_text(request.form.get("tax_number") or tenant.get("tax_number"), 40)
     new_logo = save_uploaded_image(LOGO_IMAGES_DIR, tenant["id"], request.files.get("logo"))
@@ -3293,7 +3461,11 @@ def tenant_update_settings(slug):
                        company_legal_name=%s, tax_office=%s, tax_number=%s WHERE id=%s""",
                     (wa_num, t_count, legal_name, tax_office, tax_number, tenant["id"]),
                 )
-    msg = "" if (new_logo or not request.files.get("logo") or not request.files["logo"].filename) else "⚠️ Logo kaydedilmedi: sadece JPG/PNG/WEBP ve en fazla 4 MB."
+    msg = (
+        ""
+        if (new_logo or not request.files.get("logo") or not request.files["logo"].filename)
+        else "⚠️ Logo kaydedilmedi: sadece JPG/PNG/WEBP ve en fazla 4 MB."
+    )
     return back_to_panel(slug, msg or "Ayarlar kaydedildi.", "pane-settings")
 
 
@@ -3475,8 +3647,13 @@ def superadmin_edit_tenant(tenant_id):
                         """UPDATE tenants SET business_name=%s, owner_email=%s, plan=%s, module_type=%s,
                            table_count=%s, password_hash=%s WHERE id=%s""",
                         (
-                            business_name, owner_email, plan, module_type,
-                            table_count, generate_password_hash(new_password), tenant_id,
+                            business_name,
+                            owner_email,
+                            plan,
+                            module_type,
+                            table_count,
+                            generate_password_hash(new_password),
+                            tenant_id,
                         ),
                     )
                 else:
@@ -3496,281 +3673,3 @@ def superadmin_delete_tenant(tenant_id):
 
 if __name__ == "__main__":
     app.run(debug=os.environ.get("FLASK_DEBUG") == "1")
-```[cite: 11]
-
-### 2. Tam Güncel `plasiyer_panel.html`
-
-```html
-<!DOCTYPE html>
-<html lang="tr">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="csrf-token" content="{{ csrf_token() }}">
-  <title>Düzgünler Elektrik | Saha Plasiyer Paneli</title>
-  <script src="https://cdn.tailwindcss.com"></script>
-  <link rel="stylesheet" href="{{ url_for('duzgunler.static', filename='panel.css') }}">
-</head>
-<body class="dzg-panel-body min-h-screen flex flex-col">
-
-  <header class="border-b border-slate-800 bg-slate-950/85 backdrop-blur-md">
-    <div class="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
-      <div>
-        <div class="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Düzgünler Saha Satış</div>
-        <div class="text-sm font-bold text-white">{{ session.get('dzg_ad_soyad', 'Plasiyer') }} • {{ session.get('dzg_bolge', '') }}</div>
-      </div>
-      <div class="flex items-center gap-2">
-        <a href="{{ url_for('duzgunler.index') }}" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200">Vitrin ↗</a>
-        <a href="{{ url_for('duzgunler.cikis') }}" class="px-3 py-1.5 rounded-lg bg-red-500/15 text-red-300 border border-red-500/30 text-xs">Çıkış</a>
-      </div>
-    </div>
-  </header>
-
-  <main class="max-w-7xl w-full mx-auto px-4 sm:px-6 py-8 space-y-6">
-    {% with messages = get_flashed_messages(with_categories=true) %}
-      {% if messages %}
-        <div class="space-y-2">
-          {% for cat, msg in messages %}
-            <div class="p-3.5 rounded-xl text-sm border
-              {% if cat == 'success' %}bg-emerald-500/10 border-emerald-500/30 text-emerald-300
-              {% elif cat == 'danger' %}bg-red-500/10 border-red-500/30 text-red-300
-              {% else %}bg-amber-500/10 border-amber-500/30 text-amber-300{% endif %}">
-              {{ msg }}
-            </div>
-          {% endfor %}
-        </div>
-      {% endif %}
-    {% endwith %}
-
-    <!-- Bayi Adına Kalemli Sipariş Oluşturma -->
-    <div class="dzg-card p-6 space-y-4">
-      <div class="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h2 class="text-xl font-bold text-white">Bayi Adına Kalemli Sipariş Gir</h2>
-          <p class="text-xs text-slate-400">Bayi seçtiğinizde net fiyatlar o bayinin iskonto oranına göre otomatik hesaplanır.</p>
-        </div>
-
-        <div class="flex flex-wrap items-center gap-2">
-          <select id="seciliBayiSelect" onchange="bayiDegisti()" class="dzg-select px-3.5 py-2 text-xs">
-            {% for b in bayiler %}
-              <option value="{{ b.id }}" data-iskonto="{{ b.iskonto_orani }}">
-                {{ b.firma_unvani }} (%{{ "%.1f"|format(b.iskonto_orani) }})
-              </option>
-            {% endfor %}
-          </select>
-          <input id="plasiyerNotInput" type="text" placeholder="Sipariş notu..." class="dzg-input px-3 py-2 text-xs w-48">
-          <button type="button" onclick="plasiyerSepetTemizle()" class="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs">Temizle</button>
-          <button type="button" onclick="plasiyerSiparisGonder()" class="dzg-btn-primary px-4 py-2 text-xs">Siparişi Kaydet</button>
-        </div>
-      </div>
-
-      <div class="grid grid-cols-1 md:grid-cols-3 gap-3 pt-2 border-t border-slate-800">
-        <div>
-          <label class="block text-[11px] text-slate-400 mb-1">Ürün Seçin</label>
-          <select id="plasiyerUrunSelect" class="dzg-select w-full px-3 py-2 text-xs">
-            {% for u in urunler %}
-              <option value="{{ u.id }}"
-                      data-stok-kodu="{{ u.stok_kodu }}"
-                      data-urun-adi="{{ u.urun_adi }}"
-                      data-liste="{{ u.liste_fiyati }}"
-                      data-stok="{{ u.stok_adedi }}">
-                {{ u.stok_kodu }} — {{ u.urun_adi }} (Liste: {{ "%.2f"|format(u.liste_fiyati) }} ₺ | Stok: {{ u.stok_adedi }})
-              </option>
-            {% endfor %}
-          </select>
-        </div>
-        <div>
-          <label class="block text-[11px] text-slate-400 mb-1">Adet</label>
-          <input id="plasiyerAdetInput" type="number" min="1" value="1" class="dzg-input w-full px-3 py-2 text-xs">
-        </div>
-        <div class="flex items-end">
-          <button type="button" onclick="plasiyerKalemEkle()" class="dzg-btn-primary w-full py-2 text-xs">+ Sepete Kalem Ekle</button>
-        </div>
-      </div>
-
-      <div id="plasiyerSepetListesi" class="text-xs text-slate-400 border-t border-slate-800 pt-3">
-        Sepet boş.
-      </div>
-      <div class="flex flex-wrap items-center justify-between text-xs pt-1">
-        <span class="text-slate-400">KDV Hariç Net Tutar: <strong id="plasiyerNetTutar" class="text-amber-400">0.00 ₺</strong></span>
-        <span class="text-slate-400">KDV Dahil (%20) Tahmini Tutar: <strong id="plasiyerKdvTutar" class="text-emerald-400">0.00 ₺</strong></span>
-      </div>
-    </div>
-
-    <!-- Bayi İskonto & Durum Yönetimi -->
-    <div class="dzg-card p-6 space-y-4">
-      <h2 class="text-lg font-bold text-white">Bayi İskonto & Durum Listesi</h2>
-      <div class="overflow-x-auto">
-        <table class="dzg-table w-full text-sm text-left">
-          <thead>
-            <tr>
-              <th>Firma / Yetkili</th>
-              <th>Şehir / Telefon</th>
-              <th>İskonto (%) / Durum</th>
-            </tr>
-          </thead>
-          <tbody>
-            {% for b in bayiler %}
-              <tr>
-                <td>
-                  <div class="font-semibold text-white">{{ b.firma_unvani }}</div>
-                  <div class="text-xs text-slate-400">{{ b.yetkili_ad_soyad }} • {{ b.vergi_no }}</div>
-                </td>
-                <td class="text-xs text-slate-300">{{ b.sehir }} • {{ b.telefon }}</td>
-                <td>
-                  <form method="POST" action="{{ url_for('duzgunler.bayi_guncelle', bayi_id=b.id) }}" class="flex items-center gap-2">
-                    <input type="number" step="0.5" min="0" max="80" name="iskonto_orani" value="{{ b.iskonto_orani }}" class="dzg-input w-20 px-2 py-1 text-xs">
-                    <select name="durum" class="dzg-select px-2 py-1 text-xs">
-                      <option value="aktif" {% if b.durum == 'aktif' %}selected{% endif %}>Aktif</option>
-                      <option value="beklemede" {% if b.durum == 'beklemede' %}selected{% endif %}>Beklemede</option>
-                      <option value="pasif" {% if b.durum == 'pasif' %}selected{% endif %}>Pasif</option>
-                    </select>
-                    <button type="submit" class="dzg-btn-primary px-3 py-1 text-xs">Kaydet</button>
-                  </form>
-                </td>
-              </tr>
-            {% endfor %}
-          </tbody>
-        </table>
-      </div>
-    </div>
-
-    <!-- Son Siparişler ve Kalemleri -->
-    <div class="dzg-card p-6 space-y-4">
-      <h2 class="text-lg font-bold text-white">Son Siparişler & Kalemleri</h2>
-      <div class="overflow-x-auto">
-        <table class="dzg-table w-full text-sm text-left">
-          <thead>
-            <tr>
-              <th>Sipariş No</th>
-              <th>Bayi</th>
-              <th>Kalemler</th>
-              <th>Tutar</th>
-              <th>Durum</th>
-            </tr>
-          </thead>
-          <tbody>
-            {% for s in siparisler[:15] %}
-              <tr>
-                <td class="font-mono text-amber-400">{{ s.siparis_no }}</td>
-                <td class="text-white font-medium">{{ s.firma_unvani or 'Bayi' }}</td>
-                <td class="text-xs">
-                  {% for k in s.kalemler %}
-                    <div class="text-slate-200">• {{ k.urun_adi }} ({{ k.adet }} × {{ "%.2f"|format(k.birim_fiyat) }} ₺)</div>
-                  {% else %}
-                    <span class="text-slate-500">-</span>
-                  {% endfor %}
-                </td>
-                <td class="font-semibold text-emerald-400">{{ "%.2f"|format(s.toplam_tutar) }} ₺</td>
-                <td class="text-xs">{{ s.durum }}</td>
-              </tr>
-            {% endfor %}
-          </tbody>
-        </table>
-      </div>
-    </div>
-  </main>
-
-  <script>
-    let pSepet = [];
-
-    function aktifIskontoCarpan() {
-      const sel = document.getElementById("seciliBayiSelect");
-      const opt = sel?.options[sel.selectedIndex];
-      const isk = parseFloat(opt?.dataset.iskonto || "15") || 0;
-      return (100 - isk) / 100;
-    }
-
-    function bayiDegisti() {
-      const carpan = aktifIskontoCarpan();
-      pSepet.forEach((k) => {
-        k.birim_fiyat = Number((k.liste_fiyati * carpan).toFixed(2));
-      });
-      pSepetGuncelle();
-    }
-
-    function plasiyerKalemEkle() {
-      const sel = document.getElementById("plasiyerUrunSelect");
-      const opt = sel?.options[sel.selectedIndex];
-      if (!opt) return;
-
-      const urunId = parseInt(opt.value, 10);
-      const stokKodu = opt.dataset.stokKodu;
-      const urunAdi = opt.dataset.urunAdi;
-      const liste = parseFloat(opt.dataset.liste || "0") || 0;
-      const maxStok = parseInt(opt.dataset.stok || "999999", 10) || 999999;
-      let adet = parseInt(document.getElementById("plasiyerAdetInput")?.value || "1", 10) || 1;
-      if (adet < 1) adet = 1;
-      if (adet > maxStok) adet = maxStok;
-
-      const birimFiyat = Number((liste * aktifIskontoCarpan()).toFixed(2));
-      const mevcut = pSepet.find((x) => x.urun_id === urunId);
-      if (mevcut) {
-        mevcut.adet = Math.min(maxStok, mevcut.adet + adet);
-        mevcut.birim_fiyat = birimFiyat;
-      } else {
-        pSepet.push({ urun_id: urunId, stok_kodu: stokKodu, urun_adi: urunAdi, liste_fiyati: liste, adet, birim_fiyat: birimFiyat });
-      }
-      pSepetGuncelle();
-    }
-
-    function plasiyerSepetTemizle() {
-      pSepet = [];
-      pSepetGuncelle();
-    }
-
-    function pSepetGuncelle() {
-      const net = Number(pSepet.reduce((a, k) => a + k.adet * k.birim_fiyat, 0).toFixed(2));
-      const kdvDahil = Number((net * 1.20).toFixed(2));
-      document.getElementById("plasiyerNetTutar").textContent = net.toFixed(2) + " ₺";
-      document.getElementById("plasiyerKdvTutar").textContent = kdvDahil.toFixed(2) + " ₺";
-
-      const el = document.getElementById("plasiyerSepetListesi");
-      if (!pSepet.length) {
-        el.textContent = "Sepet boş.";
-        return;
-      }
-      el.innerHTML = pSepet.map((k) =>
-        `<div class="py-1 text-slate-200"><span class="font-mono text-amber-400">${k.stok_kodu}</span> ${k.urun_adi} — ${k.adet} × ${k.birim_fiyat.toFixed(2)} ₺ = <strong class="text-emerald-400">${(k.adet * k.birim_fiyat).toFixed(2)} ₺</strong></div>`
-      ).join("");
-    }
-
-    async function plasiyerSiparisGonder() {
-      const bayiId = parseInt(document.getElementById("seciliBayiSelect")?.value || "0", 10);
-      const net = Number(pSepet.reduce((a, k) => a + k.adet * k.birim_fiyat, 0).toFixed(2));
-      if (!bayiId || !pSepet.length || net <= 0) {
-        alert("Bayi seçin ve sepete en az bir kalem ekleyin.");
-        return;
-      }
-      const notlar = document.getElementById("plasiyerNotInput")?.value || "";
-      const csrfToken = document.querySelector('meta[name="csrf-token"]')?.content || "";
-      const res = await fetch("{{ url_for('duzgunler.siparis_ver') }}", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-CSRF-Token": csrfToken
-        },
-        body: JSON.stringify({ bayi_id: bayiId, toplam_tutar: net, notlar, kalemler: pSepet })
-      });
-
-      const rawText = await res.text();
-      let data = null;
-      try {
-        data = JSON.parse(rawText);
-      } catch (_) {
-        alert(`Sunucu hatası (HTTP ${res.status}): Beklenmeyen yanıt döndü.`);
-        return;
-      }
-
-      if (!res.ok || !data?.ok) {
-        alert(data?.mesaj || `Sipariş kaydedilemedi (HTTP ${res.status}).`);
-        return;
-      }
-
-      alert(data.mesaj || "Sipariş oluşturuldu.");
-      window.location.reload();
-    }
-  </script>
-</body>
-</html>
-```[cite: 11, 12]
