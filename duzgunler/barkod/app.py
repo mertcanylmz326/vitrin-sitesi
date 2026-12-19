@@ -1423,15 +1423,15 @@ def api_logo_queue_ack():
         conn.close()
 
 
-def register_barkod_to_blueprint(bp):
-    bp.add_url_rule("/barkod", endpoint="barkod_page", view_func=barkod_page, methods=["GET"])
-    bp.add_url_rule("/barkod/", endpoint="barkod_page_slash", view_func=barkod_page, methods=["GET"])
-    bp.add_url_rule("/barkod/api/list", endpoint="barkod_api_list", view_func=api_list, methods=["GET"])
-    bp.add_url_rule("/barkod/api/action", endpoint="barkod_api_action", view_func=api_action, methods=["POST"])
-    bp.add_url_rule("/barkod/api/customers", endpoint="barkod_api_customers", view_func=api_customers, methods=["GET", "POST"])
-    bp.add_url_rule("/barkod/api/orders", endpoint="barkod_api_orders", view_func=api_orders, methods=["GET"])
-    bp.add_url_rule("/barkod/api/orders/status", endpoint="barkod_api_order_status", view_func=api_order_status, methods=["POST"])
-    bp.add_url_rule("/barkod/api/finance", endpoint="barkod_api_finance", view_func=api_finance, methods=["GET", "POST"])
+#def register_barkod_to_blueprint(bp):
+    #bp.add_url_rule("/barkod", endpoint="barkod_page", view_func=barkod_page, methods=["GET"])
+    #bp.add_url_rule("/barkod/", endpoint="barkod_page_slash", view_func=barkod_page, methods=["GET"])
+    #bp.add_url_rule("/barkod/api/list", endpoint="barkod_api_list", view_func=api_list, methods=["GET"])
+    #bp.add_url_rule("/barkod/api/action", endpoint="barkod_api_action", view_func=api_action, methods=["POST"])
+    #bp.add_url_rule("/barkod/api/customers", endpoint="barkod_api_customers", view_func=api_customers, methods=["GET", "POST"])
+    #bp.add_url_rule("/barkod/api/orders", endpoint="barkod_api_orders", view_func=api_orders, methods=["GET"])
+    #bp.add_url_rule("/barkod/api/orders/status", endpoint="barkod_api_order_status", view_func=api_order_status, methods=["POST"])
+    #bp.add_url_rule("/barkod/api/finance", endpoint="barkod_api_finance", view_func=api_finance, methods=["GET", "POST"])
     bp.add_url_rule("/barkod/api/sync", endpoint="barkod_api_sync", view_func=api_sync, methods=["POST"])
     bp.add_url_rule("/barkod/api/sync-to-supabase", endpoint="barkod_api_sync_to_supabase", view_func=api_sync_to_supabase, methods=["POST"])
     bp.add_url_rule("/barkod/api/logo-queue", endpoint="barkod_api_logo_queue", view_func=api_logo_queue, methods=["GET"])
