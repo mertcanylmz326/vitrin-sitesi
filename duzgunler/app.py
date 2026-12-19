@@ -1,6 +1,7 @@
 import csv
 import hmac
 import io
+import json
 import os
 import random
 import secrets
@@ -10,6 +11,7 @@ import psycopg2
 from psycopg2.extras import RealDictCursor
 from flask import (
     Blueprint,
+    Flask,
     Response,
     request,
     redirect,
@@ -20,6 +22,7 @@ from flask import (
     get_flashed_messages,
 )
 from jinja2 import Environment, FileSystemLoader, select_autoescape
+from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import generate_password_hash, check_password_hash
 
 duzgunler_bp = Blueprint(
@@ -87,6 +90,45 @@ def get_db_connection():
         sslmode=sslmode,
         connect_timeout=10,
     )
+
+
+def _logo_kuyruga_ekle(cur, kaynak_tablo, kaynak_id, islem_tipi, payload: dict):
+    cur.execute("""
+        INSERT INTO b2b_logo_kuyrugu (kaynak_tablo, kaynak_id, islem_tipi, payload_json, durum)
+        VALUES (%s, %s, %s, %s, 'bekliyor')
+    """, (kaynak_tablo, str(kaynak_id), islem_tipi, json.dumps(payload, ensure_ascii=False, default=str)))
+
+
+def _stok_hareket_yaz(cur, urun_id, depo_id, hareket_tipi, miktar, birim_fiyat=0.0, referans_no="", aciklama=""):
+    cur.execute("""
+        INSERT INTO b2b_stok_hareketleri
+        (urun_id, depo_id, hareket_tipi, miktar, birim_fiyat, referans_no, aciklama)
+        VALUES (%s, %s, %s, %s, %s, %s, %s)
+    """, (urun_id, depo_id, hareket_tipi, int(miktar), float(birim_fiyat or 0), referans_no, aciklama))
+
+
+def _urun_bul_barkod_veya_stok(cur, kod: str):
+    kod = (kod or "").strip()
+    if not kod:
+        return None
+    cur.execute("""
+        SELECT u.*, b.barkod, COALESCE(b.carpan, 1) AS barkod_carpan
+        FROM b2b_barkodlar b
+        JOIN b2b_urunler u ON u.id = b.urun_id
+        WHERE UPPER(b.barkod) = UPPER(%s)
+        LIMIT 1
+    """, (kod,))
+    row = cur.fetchone()
+    if row:
+        return row
+
+    cur.execute("""
+        SELECT *, stok_kodu AS barkod, 1 AS barkod_carpan
+        FROM b2b_urunler
+        WHERE UPPER(stok_kodu) = UPPER(%s)
+        LIMIT 1
+    """, (kod,))
+    return cur.fetchone()
 
 
 def hesapla_cari_ozet(siparisler, odemeler):
@@ -179,7 +221,7 @@ def _csv_response(filename: str, headers: list, rows: list):
 
 
 def init_db():
-    """Supabase PostgreSQL üzerinde Düzgünler Elektrik B2B tablolarını ve varsayılan verileri oluşturur."""
+    """Supabase PostgreSQL üzerinde Düzgünler Elektrik B2B, Barkod/Depo ve Logo kuyruk tablolarını oluşturur."""
     if not DATABASE_URL:
         print("Düzgünler DB başlatma atlandı: DATABASE_URL tanımlı değil.")
         return
@@ -234,6 +276,79 @@ def init_db():
                 birim VARCHAR(20) DEFAULT 'Adet',
                 gorsel_ikon VARCHAR(50) DEFAULT 'bolt',
                 aciklama TEXT
+            );
+        """)
+
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS b2b_depolar (
+                id SERIAL PRIMARY KEY,
+                kod VARCHAR(40) UNIQUE NOT NULL,
+                ad VARCHAR(150) NOT NULL,
+                aktif BOOLEAN DEFAULT TRUE,
+                olusturma_tarihi TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS b2b_barkodlar (
+                id SERIAL PRIMARY KEY,
+                urun_id INTEGER REFERENCES b2b_urunler(id) ON DELETE CASCADE,
+                barkod VARCHAR(100) UNIQUE NOT NULL,
+                birim VARCHAR(30) DEFAULT 'Adet',
+                carpan INTEGER DEFAULT 1,
+                olusturma_tarihi TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS b2b_stok_hareketleri (
+                id SERIAL PRIMARY KEY,
+                urun_id INTEGER REFERENCES b2b_urunler(id) ON DELETE CASCADE,
+                depo_id INTEGER REFERENCES b2b_depolar(id) ON DELETE SET NULL,
+                hareket_tipi VARCHAR(40) NOT NULL,
+                miktar INTEGER NOT NULL,
+                birim_fiyat NUMERIC(12,2) DEFAULT 0,
+                referans_no VARCHAR(80),
+                aciklama TEXT,
+                olusturma_tarihi TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS b2b_sayim_oturumlari (
+                id SERIAL PRIMARY KEY,
+                depo_id INTEGER REFERENCES b2b_depolar(id) ON DELETE SET NULL,
+                baslik VARCHAR(150) NOT NULL,
+                durum VARCHAR(30) DEFAULT 'acik',
+                olusturma_tarihi TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS b2b_sayim_kalemleri (
+                id SERIAL PRIMARY KEY,
+                oturum_id INTEGER REFERENCES b2b_sayim_oturumlari(id) ON DELETE CASCADE,
+                urun_id INTEGER REFERENCES b2b_urunler(id) ON DELETE CASCADE,
+                okutulan_barkod VARCHAR(100),
+                sistem_stok INTEGER NOT NULL,
+                sayilan_stok INTEGER NOT NULL,
+                fark INTEGER NOT NULL,
+                guncelleme_tarihi TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS b2b_logo_kuyrugu (
+                id SERIAL PRIMARY KEY,
+                kaynak_tablo VARCHAR(60) NOT NULL,
+                kaynak_id VARCHAR(80) NOT NULL,
+                islem_tipi VARCHAR(50) NOT NULL,
+                payload_json TEXT NOT NULL,
+                durum VARCHAR(30) DEFAULT 'bekliyor',
+                hata_mesaji TEXT,
+                deneme_sayisi INTEGER DEFAULT 0,
+                olusturma_tarihi TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                aktarim_tarihi TIMESTAMP
             );
         """)
 
@@ -324,6 +439,16 @@ def init_db():
             );
         """)
 
+        for kod, ad in [
+            ("MERKEZ", "Merkez Depo"),
+            ("SAHA-ARAC", "Saha / Plasiyer Araç Deposu"),
+        ]:
+            cur.execute("""
+                INSERT INTO b2b_depolar (kod, ad, aktif)
+                VALUES (%s, %s, TRUE)
+                ON CONFLICT (kod) DO NOTHING
+            """, (kod, ad))
+
         cur.execute("SELECT id FROM b2b_plasiyerler WHERE plasiyer_kodu = %s", ("PLS-001",))
         if not cur.fetchone():
             cur.execute("""
@@ -371,6 +496,14 @@ def init_db():
                 INSERT INTO b2b_urunler (stok_kodu, urun_adi, kategori, seri, liste_fiyati, stok_adedi, birim, gorsel_ikon, aciklama)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
             """, sample_products)
+
+        cur.execute("SELECT id, stok_kodu, birim FROM b2b_urunler")
+        for u in cur.fetchall():
+            cur.execute("""
+                INSERT INTO b2b_barkodlar (urun_id, barkod, birim, carpan)
+                VALUES (%s, %s, %s, 1)
+                ON CONFLICT (barkod) DO NOTHING
+            """, (u["id"], u["stok_kodu"], u["birim"] or "Adet"))
 
         default_payments = [
             ("HAVALE_EFT", "Havale / EFT", "Banka transferi ile sipariş onayı.", "TR00 0000 0000 0000 0000 0000 00 — Düzgünler Elektrik", True, 1),
@@ -797,7 +930,7 @@ def siparis_ver():
         conn = get_db_connection()
         cur = conn.cursor()
 
-        cur.execute("SELECT iskonto_orani, durum FROM b2b_bayiler WHERE id = %s", (bayi_id,))
+        cur.execute("SELECT id, vergi_no, iskonto_orani, durum FROM b2b_bayiler WHERE id = %s", (bayi_id,))
         bayi_row = cur.fetchone()
         if not bayi_row:
             return jsonify({
@@ -805,6 +938,10 @@ def siparis_ver():
                 "hata_kodu": "BAYI_NOT_FOUND",
                 "mesaj": "Bayi kaydı bulunamadı.",
             }), 404
+
+        cur.execute("SELECT id FROM b2b_depolar WHERE kod = 'MERKEZ' LIMIT 1")
+        merkez_row = cur.fetchone()
+        merkez_depo_id = merkez_row["id"] if merkez_row else None
 
         iskonto = float(bayi_row["iskonto_orani"] or 0)
         carpan = (100.0 - iskonto) / 100.0
@@ -893,6 +1030,30 @@ def siparis_ver():
                 k["birim_fiyat"],
                 k["satir_tutari"],
             ))
+            _stok_hareket_yaz(
+                cur,
+                k["urun_id"],
+                merkez_depo_id,
+                "SATIS_B2B",
+                -int(k["adet"]),
+                k["birim_fiyat"],
+                siparis_no,
+                f"Bayi ID: {bayi_id}",
+            )
+
+        _logo_kuyruga_ekle(
+            cur,
+            "b2b_siparisler",
+            siparis_id,
+            "SATIS_IRSALIYE_B2B",
+            {
+                "siparis_no": siparis_no,
+                "bayi_id": bayi_id,
+                "vergi_no": bayi_row["vergi_no"],
+                "toplam_tutar": toplam_tutar,
+                "kalemler": hazir_kalemler,
+            },
+        )
 
         conn.commit()
         return jsonify({
@@ -904,6 +1065,101 @@ def siparis_ver():
         if conn:
             conn.rollback()
         return jsonify({"ok": False, "hata_kodu": "SERVER_ERROR", "mesaj": str(e)}), 500
+    finally:
+        if cur:
+            cur.close()
+        if conn:
+            conn.close()
+
+
+@duzgunler_bp.route("/api/barkod-islem", methods=["POST"])
+@login_required()
+def api_barkod_islem():
+    """Barkod okutarak MAL_KABUL, SATIS, SAYIM veya TRANSFER işlemlerini tek stok havuzunda işler."""
+    data = request.get_json(silent=True) or {}
+    islem = (data.get("islem") or "").strip().upper()
+    barkod = (data.get("barkod") or "").strip()
+    depo_kod = (data.get("depo_kod") or "MERKEZ").strip().upper()
+    hedef_depo_kod = (data.get("hedef_depo_kod") or "SAHA-ARAC").strip().upper()
+    referans_no = (data.get("referans_no") or f"BRK-{random.randint(100000, 999999)}").strip()
+
+    try:
+        miktar = int(data.get("miktar") or 1)
+    except (TypeError, ValueError):
+        miktar = 0
+
+    if islem not in {"MAL_KABUL", "SATIS", "SAYIM", "TRANSFER"} or not barkod or miktar < 0:
+        return jsonify({"ok": False, "mesaj": "Geçersiz barkod işlemi veya miktar."}), 400
+
+    conn = None
+    cur = None
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+
+        urun = _urun_bul_barkod_veya_stok(cur, barkod)
+        if not urun:
+            return jsonify({"ok": False, "mesaj": f"Barkod/stok kodu bulunamadı: {barkod}"}), 404
+
+        cur.execute("SELECT id, kod FROM b2b_depolar WHERE UPPER(kod) = %s LIMIT 1", (depo_kod,))
+        depo = cur.fetchone()
+        depo_id = depo["id"] if depo else None
+
+        cur.execute("SELECT id FROM b2b_urunler WHERE id = %s FOR UPDATE", (urun["id"],))
+        kilitli = cur.fetchone()
+        mevcut_stok = int(kilitli["stok_adedi"] or 0)
+        carpan = int(urun.get("barkod_carpan") or 1)
+        islem_adet = miktar * carpan
+
+        if islem == "MAL_KABUL":
+            yeni_stok = mevcut_stok + islem_adet
+            cur.execute("UPDATE b2b_urunler SET stok_adedi = %s WHERE id = %s", (yeni_stok, urun["id"]))
+            _stok_hareket_yaz(cur, urun["id"], depo_id, "MAL_KABUL", islem_adet, urun["liste_fiyati"], referans_no, f"Barkod: {barkod}")
+            _logo_kuyruga_ekle(cur, "b2b_stok_hareketleri", referans_no, "MAL_KABUL_FISI", {"stok_kodu": urun["stok_kodu"], "barkod": barkod, "miktar": islem_adet, "depo_kod": depo_kod})
+
+        elif islem == "SATIS":
+            if islem_adet <= 0 or mevcut_stok < islem_adet:
+                conn.rollback()
+                return jsonify({"ok": False, "mesaj": f"Yetersiz stok (Mevcut: {mevcut_stok}, İstenen: {islem_adet})."}), 400
+            yeni_stok = mevcut_stok - islem_adet
+            cur.execute("UPDATE b2b_urunler SET stok_adedi = %s WHERE id = %s", (yeni_stok, urun["id"]))
+            _stok_hareket_yaz(cur, urun["id"], depo_id, "BARKOD_SATIS", -islem_adet, urun["liste_fiyati"], referans_no, f"Barkod: {barkod}")
+            _logo_kuyruga_ekle(cur, "b2b_stok_hareketleri", referans_no, "BARKOD_SATIS_FISI", {"stok_kodu": urun["stok_kodu"], "barkod": barkod, "miktar": islem_adet, "depo_kod": depo_kod})
+
+        elif islem == "TRANSFER":
+            if islem_adet <= 0 or mevcut_stok < islem_adet:
+                conn.rollback()
+                return jsonify({"ok": False, "mesaj": f"Transfer için yetersiz stok (Mevcut: {mevcut_stok})."}), 400
+            cur.execute("SELECT id FROM b2b_depolar WHERE UPPER(kod) = %s LIMIT 1", (hedef_depo_kod,))
+            hedef = cur.fetchone()
+            hedef_id = hedef["id"] if hedef else None
+            yeni_stok = mevcut_stok
+            _stok_hareket_yaz(cur, urun["id"], depo_id, "TRANSFER_CIKIS", -islem_adet, urun["liste_fiyati"], referans_no, f"Hedef: {hedef_depo_kod}")
+            _stok_hareket_yaz(cur, urun["id"], hedef_id, "TRANSFER_GIRIS", islem_adet, urun["liste_fiyati"], referans_no, f"Kaynak: {depo_kod}")
+            _logo_kuyruga_ekle(cur, "b2b_stok_hareketleri", referans_no, "DEPO_TRANSFER_FISI", {"stok_kodu": urun["stok_kodu"], "miktar": islem_adet, "kaynak_depo": depo_kod, "hedef_depo": hedef_depo_kod})
+
+        else:  # SAYIM
+            fark = islem_adet - mevcut_stok
+            yeni_stok = islem_adet
+            cur.execute("UPDATE b2b_urunler SET stok_adedi = %s WHERE id = %s", (yeni_stok, urun["id"]))
+            tip = "SAYIM_FAZLA" if fark >= 0 else "SAYIM_EKSIK"
+            _stok_hareket_yaz(cur, urun["id"], depo_id, tip, fark, urun["liste_fiyati"], referans_no, f"Sistem:{mevcut_stok} Sayılan:{islem_adet}")
+            _logo_kuyruga_ekle(cur, "b2b_stok_hareketleri", referans_no, "SAYIM_FARK_FISI", {"stok_kodu": urun["stok_kodu"], "sistem_stok": mevcut_stok, "sayilan_stok": islem_adet, "fark": fark})
+
+        conn.commit()
+        return jsonify({
+            "ok": True,
+            "islem": islem,
+            "referans_no": referans_no,
+            "stok_kodu": urun["stok_kodu"],
+            "urun_adi": urun["urun_adi"],
+            "onceki_stok": mevcut_stok,
+            "yeni_stok": yeni_stok,
+        })
+    except Exception as e:
+        if conn:
+            conn.rollback()
+        return jsonify({"ok": False, "mesaj": str(e)}), 500
     finally:
         if cur:
             cur.close()
@@ -1050,6 +1306,12 @@ def admin_panel():
     cur.execute("SELECT id, kullanici_adi, ad_soyad, rol, aktif, olusturma_tarihi FROM b2b_yoneticiler ORDER BY id ASC")
     yoneticiler = cur.fetchall()
 
+    cur.execute("SELECT * FROM b2b_depolar ORDER BY id ASC")
+    depolar = cur.fetchall()
+
+    cur.execute("SELECT * FROM b2b_logo_kuyrugu ORDER BY id DESC LIMIT 200")
+    logo_kuyrugu = cur.fetchall()
+
     cur.close()
     conn.close()
 
@@ -1087,6 +1349,8 @@ def admin_panel():
         formlar=formlar,
         yeni_formlar=yeni_formlar,
         yoneticiler=yoneticiler,
+        depolar=depolar,
+        logo_kuyrugu=logo_kuyrugu,
         toplam_ciro=toplam_ciro,
         env_admin_aktif=DZG_ADMIN_ENABLED,
         db_tanimli=bool(DATABASE_URL),
@@ -1121,6 +1385,14 @@ def admin_export_csv(tur):
             ]
             return _csv_response("duzgunler_siparisler.csv", ["Siparis No", "Bayi", "Durum", "Toplam Tutar", "Notlar"], rows)
 
+        if tur == "logo-kuyruk":
+            cur.execute("SELECT id, kaynak_tablo, kaynak_id, islem_tipi, durum, deneme_sayisi, payload_json FROM b2b_logo_kuyrugu ORDER BY id DESC")
+            rows = [
+                [r["id"], r["kaynak_tablo"], r["kaynak_id"], r["islem_tipi"], r["durum"], r["deneme_sayisi"], r["payload_json"]]
+                for r in cur.fetchall()
+            ]
+            return _csv_response("logo_tiger_edge_kuyruk.csv", ["ID", "Kaynak Tablo", "Kaynak ID", "Islem Tipi", "Durum", "Deneme", "Payload"], rows)
+
         cur.execute("SELECT id, firma_unvani, vergi_no FROM b2b_bayiler ORDER BY id ASC")
         bayiler = cur.fetchall()
         cur.execute("SELECT bayi_id, toplam_tutar, durum FROM b2b_siparisler")
@@ -1138,6 +1410,33 @@ def admin_export_csv(tur):
     finally:
         cur.close()
         conn.close()
+
+
+@duzgunler_bp.route("/admin/logo-kuyruk/<int:kuyruk_id>/tekrar", methods=["POST"])
+@dzg_admin_required
+def admin_logo_kuyruk_tekrar(kuyruk_id):
+    conn = None
+    cur = None
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("""
+            UPDATE b2b_logo_kuyrugu
+            SET durum = 'bekliyor', hata_mesaji = NULL, deneme_sayisi = deneme_sayisi + 1
+            WHERE id = %s
+        """, (kuyruk_id,))
+        conn.commit()
+        flash("Logo Tiger Edge kuyruk kaydı yeniden beklemeye alındı.", "success")
+    except Exception as e:
+        if conn:
+            conn.rollback()
+        flash(f"Kuyruk güncelleme hatası: {e}", "danger")
+    finally:
+        if cur:
+            cur.close()
+        if conn:
+            conn.close()
+    return _admin_redirect("araclar")
 
 
 @duzgunler_bp.route("/admin/bayi-odeme/<int:odeme_id>/durum", methods=["POST"])
@@ -1239,6 +1538,7 @@ def admin_urun_ekle():
     birim = request.form.get("birim", "Adet").strip()
     gorsel_ikon = request.form.get("gorsel_ikon", "bolt").strip() or "bolt"
     aciklama = request.form.get("aciklama", "").strip()
+    barkod = request.form.get("barkod", "").strip() or stok_kodu
 
     if not stok_kodu or not urun_adi:
         flash("Stok kodu ve ürün adı zorunludur.", "danger")
@@ -1252,7 +1552,14 @@ def admin_urun_ekle():
         cur.execute("""
             INSERT INTO b2b_urunler (stok_kodu, urun_adi, kategori, seri, liste_fiyati, stok_adedi, birim, gorsel_ikon, aciklama)
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            RETURNING id
         """, (stok_kodu, urun_adi, kategori, seri, float(liste_fiyati), int(stok_adedi), birim, gorsel_ikon, aciklama))
+        urun_id = cur.fetchone()["id"]
+        cur.execute("""
+            INSERT INTO b2b_barkodlar (urun_id, barkod, birim, carpan)
+            VALUES (%s, %s, %s, 1)
+            ON CONFLICT (barkod) DO NOTHING
+        """, (urun_id, barkod, birim))
         conn.commit()
         flash(f"{urun_adi} ({stok_kodu}) kataloğa eklendi.", "success")
     except Exception as e:
@@ -1327,7 +1634,7 @@ def admin_siparis_durum(siparis_id):
     try:
         conn = get_db_connection()
         cur = conn.cursor()
-        cur.execute("SELECT durum FROM b2b_siparisler WHERE id = %s FOR UPDATE", (siparis_id,))
+        cur.execute("SELECT durum, siparis_no FROM b2b_siparisler WHERE id = %s FOR UPDATE", (siparis_id,))
         sip = cur.fetchone()
         if not sip:
             flash("Sipariş bulunamadı.", "danger")
@@ -1344,6 +1651,7 @@ def admin_siparis_durum(siparis_id):
                         "UPDATE b2b_urunler SET stok_adedi = stok_adedi + %s WHERE id = %s",
                         (int(k["adet"]), k["urun_id"]),
                     )
+                    _stok_hareket_yaz(cur, k["urun_id"], None, "IPTAL_IADE", int(k["adet"]), 0, sip["siparis_no"], "Sipariş iptali")
         elif eski_durum == "İptal" and yeni_durum != "İptal":
             for k in kalemler:
                 if k["urun_id"] and int(k["adet"] or 0) > 0:
@@ -1351,6 +1659,7 @@ def admin_siparis_durum(siparis_id):
                         "UPDATE b2b_urunler SET stok_adedi = GREATEST(0, stok_adedi - %s) WHERE id = %s",
                         (int(k["adet"]), k["urun_id"]),
                     )
+                    _stok_hareket_yaz(cur, k["urun_id"], None, "SATIS_B2B", -int(k["adet"]), 0, sip["siparis_no"], "İptal geri alındı")
 
         cur.execute("UPDATE b2b_siparisler SET durum = %s WHERE id = %s", (yeni_durum, siparis_id))
         conn.commit()
@@ -1664,7 +1973,6 @@ def admin_araclar_db_yenile():
 
 def _dzg_register_barkod_routes(bp):
     import importlib.util
-    import os
 
     barkod_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "barkod", "app.py")
     if not os.path.exists(barkod_path):
@@ -1699,3 +2007,39 @@ def _dzg_register_barkod_routes(bp):
 
 
 _dzg_register_barkod_routes(duzgunler_bp)
+
+
+def create_standalone_app():
+    flask_app = Flask(
+        __name__,
+        template_folder="templates",
+        static_folder="static",
+        static_url_path="/duzgunler/static",
+    )
+    flask_app.wsgi_app = ProxyFix(flask_app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+    secret = (os.environ.get("FLASK_SECRET_KEY") or os.environ.get("SECRET_KEY") or "").strip()
+    if not secret:
+        secret = secrets.token_hex(32)
+    flask_app.secret_key = secret
+    flask_app.config.update(
+        SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SAMESITE="Lax",
+        SESSION_COOKIE_SECURE=bool(os.environ.get("RENDER")) or os.environ.get("SESSION_COOKIE_SECURE") == "1",
+    )
+    flask_app.register_blueprint(duzgunler_bp)
+
+    @flask_app.route("/")
+    def _root_to_duzgunler():
+        return redirect(url_for("duzgunler.index"))
+
+    @flask_app.route("/healthz")
+    def _healthz():
+        return "ok", 200
+
+    if DATABASE_URL:
+        init_db()
+    return flask_app
+
+
+if "app" not in globals():
+    app = create_standalone_app()
