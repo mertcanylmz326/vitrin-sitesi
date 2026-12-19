@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="csrf-token" content="{{ csrf_token() }}">
   <title>Düzgünler Elektrik | Saha Plasiyer Paneli</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <link rel="stylesheet" href="{{ url_for('duzgunler.static', filename='panel.css') }}">
@@ -239,9 +240,13 @@
         return;
       }
       const notlar = document.getElementById("plasiyerNotInput")?.value || "";
+      const csrfToken = document.querySelector('meta[name="csrf-token"]')?.content || "";
       const res = await fetch("{{ url_for('duzgunler.siparis_ver') }}", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": csrfToken
+        },
         body: JSON.stringify({ bayi_id: bayiId, toplam_tutar: net, notlar, kalemler: pSepet })
       });
 
