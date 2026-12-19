@@ -718,7 +718,6 @@ def init_db():
                 """
             )
 
-            # Bit Pazari & Mezat tabloları (schema.prisma uyumlu çekirdek yapı)
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS mezat_products (
@@ -1670,7 +1669,9 @@ def inject_csrf_token():
 
 @app.before_request
 def csrf_protect():
-    if request.method in ("POST", "PUT", "PATCH", "DELETE") and request.endpoint not in CSRF_EXEMPT_ENDPOINTS:
+    if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        if request.endpoint in CSRF_EXEMPT_ENDPOINTS or request.path.startswith("/duzgunler/api/"):
+            return
         sent = request.form.get("csrf_token") or request.headers.get("X-CSRF-Token", "")
         expected = session.get("_csrf", "")
         if not sent or not expected or not hmac.compare_digest(sent.encode("utf-8"), expected.encode("utf-8")):
@@ -3495,3 +3496,281 @@ def superadmin_delete_tenant(tenant_id):
 
 if __name__ == "__main__":
     app.run(debug=os.environ.get("FLASK_DEBUG") == "1")
+```[cite: 11]
+
+### 2. Tam Güncel `plasiyer_panel.html`
+
+```html
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="csrf-token" content="{{ csrf_token() }}">
+  <title>Düzgünler Elektrik | Saha Plasiyer Paneli</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="stylesheet" href="{{ url_for('duzgunler.static', filename='panel.css') }}">
+</head>
+<body class="dzg-panel-body min-h-screen flex flex-col">
+
+  <header class="border-b border-slate-800 bg-slate-950/85 backdrop-blur-md">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
+      <div>
+        <div class="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Düzgünler Saha Satış</div>
+        <div class="text-sm font-bold text-white">{{ session.get('dzg_ad_soyad', 'Plasiyer') }} • {{ session.get('dzg_bolge', '') }}</div>
+      </div>
+      <div class="flex items-center gap-2">
+        <a href="{{ url_for('duzgunler.index') }}" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200">Vitrin ↗</a>
+        <a href="{{ url_for('duzgunler.cikis') }}" class="px-3 py-1.5 rounded-lg bg-red-500/15 text-red-300 border border-red-500/30 text-xs">Çıkış</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="max-w-7xl w-full mx-auto px-4 sm:px-6 py-8 space-y-6">
+    {% with messages = get_flashed_messages(with_categories=true) %}
+      {% if messages %}
+        <div class="space-y-2">
+          {% for cat, msg in messages %}
+            <div class="p-3.5 rounded-xl text-sm border
+              {% if cat == 'success' %}bg-emerald-500/10 border-emerald-500/30 text-emerald-300
+              {% elif cat == 'danger' %}bg-red-500/10 border-red-500/30 text-red-300
+              {% else %}bg-amber-500/10 border-amber-500/30 text-amber-300{% endif %}">
+              {{ msg }}
+            </div>
+          {% endfor %}
+        </div>
+      {% endif %}
+    {% endwith %}
+
+    <!-- Bayi Adına Kalemli Sipariş Oluşturma -->
+    <div class="dzg-card p-6 space-y-4">
+      <div class="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h2 class="text-xl font-bold text-white">Bayi Adına Kalemli Sipariş Gir</h2>
+          <p class="text-xs text-slate-400">Bayi seçtiğinizde net fiyatlar o bayinin iskonto oranına göre otomatik hesaplanır.</p>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <select id="seciliBayiSelect" onchange="bayiDegisti()" class="dzg-select px-3.5 py-2 text-xs">
+            {% for b in bayiler %}
+              <option value="{{ b.id }}" data-iskonto="{{ b.iskonto_orani }}">
+                {{ b.firma_unvani }} (%{{ "%.1f"|format(b.iskonto_orani) }})
+              </option>
+            {% endfor %}
+          </select>
+          <input id="plasiyerNotInput" type="text" placeholder="Sipariş notu..." class="dzg-input px-3 py-2 text-xs w-48">
+          <button type="button" onclick="plasiyerSepetTemizle()" class="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs">Temizle</button>
+          <button type="button" onclick="plasiyerSiparisGonder()" class="dzg-btn-primary px-4 py-2 text-xs">Siparişi Kaydet</button>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-3 pt-2 border-t border-slate-800">
+        <div>
+          <label class="block text-[11px] text-slate-400 mb-1">Ürün Seçin</label>
+          <select id="plasiyerUrunSelect" class="dzg-select w-full px-3 py-2 text-xs">
+            {% for u in urunler %}
+              <option value="{{ u.id }}"
+                      data-stok-kodu="{{ u.stok_kodu }}"
+                      data-urun-adi="{{ u.urun_adi }}"
+                      data-liste="{{ u.liste_fiyati }}"
+                      data-stok="{{ u.stok_adedi }}">
+                {{ u.stok_kodu }} — {{ u.urun_adi }} (Liste: {{ "%.2f"|format(u.liste_fiyati) }} ₺ | Stok: {{ u.stok_adedi }})
+              </option>
+            {% endfor %}
+          </select>
+        </div>
+        <div>
+          <label class="block text-[11px] text-slate-400 mb-1">Adet</label>
+          <input id="plasiyerAdetInput" type="number" min="1" value="1" class="dzg-input w-full px-3 py-2 text-xs">
+        </div>
+        <div class="flex items-end">
+          <button type="button" onclick="plasiyerKalemEkle()" class="dzg-btn-primary w-full py-2 text-xs">+ Sepete Kalem Ekle</button>
+        </div>
+      </div>
+
+      <div id="plasiyerSepetListesi" class="text-xs text-slate-400 border-t border-slate-800 pt-3">
+        Sepet boş.
+      </div>
+      <div class="flex flex-wrap items-center justify-between text-xs pt-1">
+        <span class="text-slate-400">KDV Hariç Net Tutar: <strong id="plasiyerNetTutar" class="text-amber-400">0.00 ₺</strong></span>
+        <span class="text-slate-400">KDV Dahil (%20) Tahmini Tutar: <strong id="plasiyerKdvTutar" class="text-emerald-400">0.00 ₺</strong></span>
+      </div>
+    </div>
+
+    <!-- Bayi İskonto & Durum Yönetimi -->
+    <div class="dzg-card p-6 space-y-4">
+      <h2 class="text-lg font-bold text-white">Bayi İskonto & Durum Listesi</h2>
+      <div class="overflow-x-auto">
+        <table class="dzg-table w-full text-sm text-left">
+          <thead>
+            <tr>
+              <th>Firma / Yetkili</th>
+              <th>Şehir / Telefon</th>
+              <th>İskonto (%) / Durum</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for b in bayiler %}
+              <tr>
+                <td>
+                  <div class="font-semibold text-white">{{ b.firma_unvani }}</div>
+                  <div class="text-xs text-slate-400">{{ b.yetkili_ad_soyad }} • {{ b.vergi_no }}</div>
+                </td>
+                <td class="text-xs text-slate-300">{{ b.sehir }} • {{ b.telefon }}</td>
+                <td>
+                  <form method="POST" action="{{ url_for('duzgunler.bayi_guncelle', bayi_id=b.id) }}" class="flex items-center gap-2">
+                    <input type="number" step="0.5" min="0" max="80" name="iskonto_orani" value="{{ b.iskonto_orani }}" class="dzg-input w-20 px-2 py-1 text-xs">
+                    <select name="durum" class="dzg-select px-2 py-1 text-xs">
+                      <option value="aktif" {% if b.durum == 'aktif' %}selected{% endif %}>Aktif</option>
+                      <option value="beklemede" {% if b.durum == 'beklemede' %}selected{% endif %}>Beklemede</option>
+                      <option value="pasif" {% if b.durum == 'pasif' %}selected{% endif %}>Pasif</option>
+                    </select>
+                    <button type="submit" class="dzg-btn-primary px-3 py-1 text-xs">Kaydet</button>
+                  </form>
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Son Siparişler ve Kalemleri -->
+    <div class="dzg-card p-6 space-y-4">
+      <h2 class="text-lg font-bold text-white">Son Siparişler & Kalemleri</h2>
+      <div class="overflow-x-auto">
+        <table class="dzg-table w-full text-sm text-left">
+          <thead>
+            <tr>
+              <th>Sipariş No</th>
+              <th>Bayi</th>
+              <th>Kalemler</th>
+              <th>Tutar</th>
+              <th>Durum</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for s in siparisler[:15] %}
+              <tr>
+                <td class="font-mono text-amber-400">{{ s.siparis_no }}</td>
+                <td class="text-white font-medium">{{ s.firma_unvani or 'Bayi' }}</td>
+                <td class="text-xs">
+                  {% for k in s.kalemler %}
+                    <div class="text-slate-200">• {{ k.urun_adi }} ({{ k.adet }} × {{ "%.2f"|format(k.birim_fiyat) }} ₺)</div>
+                  {% else %}
+                    <span class="text-slate-500">-</span>
+                  {% endfor %}
+                </td>
+                <td class="font-semibold text-emerald-400">{{ "%.2f"|format(s.toplam_tutar) }} ₺</td>
+                <td class="text-xs">{{ s.durum }}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    let pSepet = [];
+
+    function aktifIskontoCarpan() {
+      const sel = document.getElementById("seciliBayiSelect");
+      const opt = sel?.options[sel.selectedIndex];
+      const isk = parseFloat(opt?.dataset.iskonto || "15") || 0;
+      return (100 - isk) / 100;
+    }
+
+    function bayiDegisti() {
+      const carpan = aktifIskontoCarpan();
+      pSepet.forEach((k) => {
+        k.birim_fiyat = Number((k.liste_fiyati * carpan).toFixed(2));
+      });
+      pSepetGuncelle();
+    }
+
+    function plasiyerKalemEkle() {
+      const sel = document.getElementById("plasiyerUrunSelect");
+      const opt = sel?.options[sel.selectedIndex];
+      if (!opt) return;
+
+      const urunId = parseInt(opt.value, 10);
+      const stokKodu = opt.dataset.stokKodu;
+      const urunAdi = opt.dataset.urunAdi;
+      const liste = parseFloat(opt.dataset.liste || "0") || 0;
+      const maxStok = parseInt(opt.dataset.stok || "999999", 10) || 999999;
+      let adet = parseInt(document.getElementById("plasiyerAdetInput")?.value || "1", 10) || 1;
+      if (adet < 1) adet = 1;
+      if (adet > maxStok) adet = maxStok;
+
+      const birimFiyat = Number((liste * aktifIskontoCarpan()).toFixed(2));
+      const mevcut = pSepet.find((x) => x.urun_id === urunId);
+      if (mevcut) {
+        mevcut.adet = Math.min(maxStok, mevcut.adet + adet);
+        mevcut.birim_fiyat = birimFiyat;
+      } else {
+        pSepet.push({ urun_id: urunId, stok_kodu: stokKodu, urun_adi: urunAdi, liste_fiyati: liste, adet, birim_fiyat: birimFiyat });
+      }
+      pSepetGuncelle();
+    }
+
+    function plasiyerSepetTemizle() {
+      pSepet = [];
+      pSepetGuncelle();
+    }
+
+    function pSepetGuncelle() {
+      const net = Number(pSepet.reduce((a, k) => a + k.adet * k.birim_fiyat, 0).toFixed(2));
+      const kdvDahil = Number((net * 1.20).toFixed(2));
+      document.getElementById("plasiyerNetTutar").textContent = net.toFixed(2) + " ₺";
+      document.getElementById("plasiyerKdvTutar").textContent = kdvDahil.toFixed(2) + " ₺";
+
+      const el = document.getElementById("plasiyerSepetListesi");
+      if (!pSepet.length) {
+        el.textContent = "Sepet boş.";
+        return;
+      }
+      el.innerHTML = pSepet.map((k) =>
+        `<div class="py-1 text-slate-200"><span class="font-mono text-amber-400">${k.stok_kodu}</span> ${k.urun_adi} — ${k.adet} × ${k.birim_fiyat.toFixed(2)} ₺ = <strong class="text-emerald-400">${(k.adet * k.birim_fiyat).toFixed(2)} ₺</strong></div>`
+      ).join("");
+    }
+
+    async function plasiyerSiparisGonder() {
+      const bayiId = parseInt(document.getElementById("seciliBayiSelect")?.value || "0", 10);
+      const net = Number(pSepet.reduce((a, k) => a + k.adet * k.birim_fiyat, 0).toFixed(2));
+      if (!bayiId || !pSepet.length || net <= 0) {
+        alert("Bayi seçin ve sepete en az bir kalem ekleyin.");
+        return;
+      }
+      const notlar = document.getElementById("plasiyerNotInput")?.value || "";
+      const csrfToken = document.querySelector('meta[name="csrf-token"]')?.content || "";
+      const res = await fetch("{{ url_for('duzgunler.siparis_ver') }}", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": csrfToken
+        },
+        body: JSON.stringify({ bayi_id: bayiId, toplam_tutar: net, notlar, kalemler: pSepet })
+      });
+
+      const rawText = await res.text();
+      let data = null;
+      try {
+        data = JSON.parse(rawText);
+      } catch (_) {
+        alert(`Sunucu hatası (HTTP ${res.status}): Beklenmeyen yanıt döndü.`);
+        return;
+      }
+
+      if (!res.ok || !data?.ok) {
+        alert(data?.mesaj || `Sipariş kaydedilemedi (HTTP ${res.status}).`);
+        return;
+      }
+
+      alert(data.mesaj || "Sipariş oluşturuldu.");
+      window.location.reload();
+    }
+  </script>
+</body>
+</html>
+```[cite: 11, 12]
