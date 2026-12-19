@@ -108,6 +108,7 @@
           </thead>
           <tbody>
             {% for b in bayiler %}
+              {% set b_durum = (b.durum or 'aktif')|lower %}
               <tr>
                 <td>
                   <div class="font-semibold text-white">{{ b.firma_unvani }}</div>
@@ -116,11 +117,12 @@
                 <td class="text-xs text-slate-300">{{ b.sehir }} • {{ b.telefon }}</td>
                 <td>
                   <form method="POST" action="{{ url_for('duzgunler.bayi_guncelle', bayi_id=b.id) }}" class="flex items-center gap-2">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                     <input type="number" step="0.5" min="0" max="80" name="iskonto_orani" value="{{ b.iskonto_orani }}" class="dzg-input w-20 px-2 py-1 text-xs">
                     <select name="durum" class="dzg-select px-2 py-1 text-xs">
-                      <option value="aktif" {% if b.durum == 'aktif' %}selected{% endif %}>Aktif</option>
-                      <option value="beklemede" {% if b.durum == 'beklemede' %}selected{% endif %}>Beklemede</option>
-                      <option value="pasif" {% if b.durum == 'pasif' %}selected{% endif %}>Pasif</option>
+                      <option value="aktif" {% if b_durum == 'aktif' %}selected{% endif %}>Aktif</option>
+                      <option value="beklemede" {% if b_durum == 'beklemede' %}selected{% endif %}>Beklemede</option>
+                      <option value="pasif" {% if b_durum == 'pasif' %}selected{% endif %}>Pasif</option>
                     </select>
                     <button type="submit" class="dzg-btn-primary px-3 py-1 text-xs">Kaydet</button>
                   </form>
@@ -195,7 +197,14 @@
       const stokKodu = opt.dataset.stokKodu;
       const urunAdi = opt.dataset.urunAdi;
       const liste = parseFloat(opt.dataset.liste || "0") || 0;
-      const maxStok = parseInt(opt.dataset.stok || "999999", 10) || 999999;
+      const rawStok = parseInt(opt.dataset.stok, 10);
+      const maxStok = Number.isFinite(rawStok) ? rawStok : 999999;
+
+      if (maxStok <= 0) {
+        alert("Bu ürünün stoğu tükenmiştir.");
+        return;
+      }
+
       let adet = parseInt(document.getElementById("plasiyerAdetInput")?.value || "1", 10) || 1;
       if (adet < 1) adet = 1;
       if (adet > maxStok) adet = maxStok;
