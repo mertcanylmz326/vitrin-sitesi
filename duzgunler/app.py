@@ -1072,6 +1072,138 @@ def siparis_ver():
             conn.close()
 
 
+@duzgunler_bp.route("/api/b2c-siparis", methods=["POST"])
+def api_b2c_siparis():
+    """B2C vitrinden giriş yapmadan hızlı sipariş: tek stoktan düşer, hareket ve Logo kuyruğuna yazar."""
+    data = request.get_json(silent=True) or {}
+    ad_soyad = (data.get("ad_soyad") or "").strip()[:150]
+    telefon = (data.get("telefon") or "").strip()[:40]
+    adres = (data.get("adres") or "").strip()[:500]
+    kalemler_raw = data.get("kalemler") or []
+
+    if not ad_soyad or not telefon or not isinstance(kalemler_raw, list) or not kalemler_raw:
+        return jsonify({
+            "ok": False,
+            "mesaj": "Ad soyad, telefon ve en az bir ürün zorunludur.",
+        }), 400
+
+    siparis_no = f"B2C-{random.randint(100000, 999999)}"
+    conn = None
+    cur = None
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+
+        cur.execute("SELECT id FROM b2b_depolar WHERE kod = 'MERKEZ' LIMIT 1")
+        merkez = cur.fetchone()
+        merkez_depo_id = merkez["id"] if merkez else None
+
+        hazir_kalemler = []
+        toplam_tutar = 0.0
+
+        for item in kalemler_raw:
+            if not isinstance(item, dict):
+                continue
+            try:
+                urun_id = int(item.get("urun_id"))
+                adet = int(item.get("adet") or 0)
+            except (TypeError, ValueError):
+                continue
+            if adet <= 0 or adet > 1000:
+                continue
+
+            cur.execute("SELECT * FROM b2b_urunler WHERE id = %s FOR UPDATE", (urun_id,))
+            urun = cur.fetchone()
+            if not urun:
+                conn.rollback()
+                return jsonify({"ok": False, "mesaj": f"Ürün bulunamadı (ID: {urun_id})."}), 404
+
+            mevcut = int(urun["stok_adedi"] or 0)
+            if mevcut < adet:
+                conn.rollback()
+                return jsonify({
+                    "ok": False,
+                    "mesaj": f"{urun['urun_adi']} için yetersiz stok (Mevcut: {mevcut}).",
+                }), 400
+
+            cur.execute(
+                "UPDATE b2b_urunler SET stok_adedi = stok_adedi - %s WHERE id = %s",
+                (adet, urun["id"]),
+            )
+            birim_fiyat = round(float(urun["liste_fiyati"] or 0), 2)
+            satir = round(birim_fiyat * adet, 2)
+            toplam_tutar = round(toplam_tutar + satir, 2)
+
+            hazir_kalemler.append({
+                "urun_id": urun["id"],
+                "stok_kodu": urun["stok_kodu"],
+                "urun_adi": urun["urun_adi"],
+                "adet": adet,
+                "birim_fiyat": birim_fiyat,
+                "satir_tutari": satir,
+            })
+
+        if not hazir_kalemler:
+            conn.rollback()
+            return jsonify({"ok": False, "mesaj": "Geçerli sipariş kalemi bulunamadı."}), 400
+
+        for k in hazir_kalemler:
+            _stok_hareket_yaz(
+                cur,
+                k["urun_id"],
+                merkez_depo_id,
+                "SATIS_B2C",
+                -k["adet"],
+                k["birim_fiyat"],
+                siparis_no,
+                f"B2C Müşteri: {ad_soyad} ({telefon})",
+            )
+
+        _logo_kuyruga_ekle(
+            cur,
+            "b2b_stok_hareketleri",
+            siparis_no,
+            "B2C_SATIS_FISI",
+            {
+                "siparis_no": siparis_no,
+                "musteri": ad_soyad,
+                "telefon": telefon,
+                "adres": adres,
+                "toplam_tutar": toplam_tutar,
+                "kalemler": hazir_kalemler,
+            },
+        )
+
+        cur.execute("""
+            INSERT INTO b2b_iletisim_formlari (form_turu, ad_soyad, firma, telefon, email, mesaj, durum)
+            VALUES (%s, %s, %s, %s, %s, %s, 'yeni')
+        """, (
+            "B2C Hızlı Sipariş",
+            ad_soyad,
+            "Bireysel (B2C)",
+            telefon,
+            "",
+            f"{siparis_no} | Toplam: {toplam_tutar:.2f} TL | Adres: {adres}",
+        ))
+
+        conn.commit()
+        return jsonify({
+            "ok": True,
+            "siparis_no": siparis_no,
+            "toplam_tutar": toplam_tutar,
+            "mesaj": f"{siparis_no} numaralı B2C siparişiniz alındı ({toplam_tutar:.2f} ₺).",
+        })
+    except Exception as e:
+        if conn:
+            conn.rollback()
+        return jsonify({"ok": False, "mesaj": str(e)}), 500
+    finally:
+        if cur:
+            cur.close()
+        if conn:
+            conn.close()
+
+
 @duzgunler_bp.route("/api/barkod-islem", methods=["POST"])
 @login_required()
 def api_barkod_islem():
@@ -1105,7 +1237,7 @@ def api_barkod_islem():
         depo = cur.fetchone()
         depo_id = depo["id"] if depo else None
 
-        cur.execute("SELECT id FROM b2b_urunler WHERE id = %s FOR UPDATE", (urun["id"],))
+        cur.execute("SELECT id, stok_adedi FROM b2b_urunler WHERE id = %s FOR UPDATE", (urun["id"],))
         kilitli = cur.fetchone()
         mevcut_stok = int(kilitli["stok_adedi"] or 0)
         carpan = int(urun.get("barkod_carpan") or 1)
@@ -1138,7 +1270,7 @@ def api_barkod_islem():
             _stok_hareket_yaz(cur, urun["id"], hedef_id, "TRANSFER_GIRIS", islem_adet, urun["liste_fiyati"], referans_no, f"Kaynak: {depo_kod}")
             _logo_kuyruga_ekle(cur, "b2b_stok_hareketleri", referans_no, "DEPO_TRANSFER_FISI", {"stok_kodu": urun["stok_kodu"], "miktar": islem_adet, "kaynak_depo": depo_kod, "hedef_depo": hedef_depo_kod})
 
-        else:  # SAYIM
+        else:
             fark = islem_adet - mevcut_stok
             yeni_stok = islem_adet
             cur.execute("UPDATE b2b_urunler SET stok_adedi = %s WHERE id = %s", (yeni_stok, urun["id"]))
@@ -1165,6 +1297,35 @@ def api_barkod_islem():
             cur.close()
         if conn:
             conn.close()
+
+
+@duzgunler_bp.route("/barkod-demo")
+@login_required()
+def barkod_demo():
+    """Müşteri demosu için sade Barkod/Depo/Sayım test ekranı."""
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT id, stok_kodu, urun_adi, stok_adedi, birim FROM b2b_urunler ORDER BY id ASC LIMIT 50")
+    urunler = cur.fetchall()
+    cur.execute("SELECT kod, ad FROM b2b_depolar WHERE aktif = TRUE ORDER BY id ASC")
+    depolar = cur.fetchall()
+    cur.execute("""
+        SELECT h.*, u.stok_kodu, u.urun_adi
+        FROM b2b_stok_hareketleri h
+        LEFT JOIN b2b_urunler u ON u.id = h.urun_id
+        ORDER BY h.id DESC
+        LIMIT 20
+    """)
+    hareketler = cur.fetchall()
+    cur.close()
+    conn.close()
+
+    return dzg_render(
+        "barkod_demo.html",
+        urunler=urunler,
+        depolar=depolar,
+        hareketler=hareketler,
+    )
 
 
 @duzgunler_bp.route("/plasiyer/bayi-guncelle/<int:bayi_id>", methods=["POST"])
@@ -1206,9 +1367,6 @@ def cikis():
     return redirect(url_for("duzgunler.index"))
 
 
-# ---------------------------------------------------------------------------
-# Düzgünler B2B Yönetim (Admin) Paneli — 16 Modüllü Tam Yapı
-# ---------------------------------------------------------------------------
 @duzgunler_bp.route("/admin/login", methods=["GET", "POST"])
 def admin_login():
     error = None
