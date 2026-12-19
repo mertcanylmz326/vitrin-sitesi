@@ -3,6 +3,7 @@ import hmac
 import io
 import os
 import random
+import secrets
 from functools import wraps
 from urllib.parse import urlparse
 import psycopg2
@@ -35,6 +36,15 @@ DZG_ADMIN_PASS = os.environ.get("DZG_ADMIN_PASS", "").strip()
 DZG_ADMIN_ENABLED = bool(DZG_ADMIN_USER and DZG_ADMIN_PASS)
 KDV_ORANI = 0.20
 
+
+def _get_csrf_token() -> str:
+    tok = session.get("_csrf")
+    if not tok:
+        tok = secrets.token_urlsafe(24)
+        session["_csrf"] = tok
+    return tok
+
+
 _DZG_TEMPLATE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates")
 _dzg_env = Environment(
     loader=FileSystemLoader(_DZG_TEMPLATE_DIR),
@@ -45,11 +55,13 @@ _dzg_env.globals.update({
     "session": session,
     "request": request,
     "get_flashed_messages": get_flashed_messages,
+    "csrf_token": _get_csrf_token,
 })
 
 
 def dzg_render(template_name, **context):
     context.setdefault("get_flashed_messages", get_flashed_messages)
+    context.setdefault("csrf_token", _get_csrf_token)
     tmpl = _dzg_env.get_template(template_name)
     return tmpl.render(**context)
 
