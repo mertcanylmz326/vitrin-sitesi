@@ -1120,3 +1120,305 @@ refreshAll();
 </script>
 </body>
 </html>
+"""
+
+
+def barkod_page():
+    return render_template_string(HTML_PAGE)
+
+
+def _db_queue_count():
+    if not HAS_PG or not SUPABASE_DB_URL:
+        return 0
+    conn = None
+    try:
+        conn = get_pg_conn()
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM b2b_logo_kuyrugu WHERE durum = 'bekliyor'")
+            return int(cur.fetchone()[0] or 0)
+    except Exception:
+        return 0
+    finally:
+        if conn:
+            conn.close()
+
+
+def api_list():
+    source = request.args.get("source", "both").strip().lower()
+    q_count = len(MEMORY_QUEUE) + _db_queue_count()
+    try:
+        if source == "supabase":
+            return jsonify({"ok": True, "items": fetch_supabase_items(), "queue_count": q_count})
+        if source == "sheets":
+            return jsonify({"ok": True, "items": fetch_sheets_items(), "queue_count": q_count})
+        if source == "logo":
+            return jsonify({"ok": True, "items": fetch_logo_items(), "queue_count": q_count})
+
+        merged, seen = [], set()
+        for fetcher in (fetch_supabase_items, fetch_sheets_items, fetch_logo_items):
+            if fetcher is fetch_logo_items and not logo_configured():
+                continue
+            try:
+                for it in fetcher():
+                    code = clean_code(it.get("stok_kodu") or it.get("barcode")).upper()
+                    if code and code not in seen:
+                        seen.add(code)
+                        merged.append(it)
+            except Exception:
+                pass
+        return jsonify({"ok": True, "items": merged, "queue_count": q_count})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e), "queue_count": q_count})
+
+
+def api_action():
+    payload = normalize_payload_code(request.get_json(force=True) or {})
+    source = str(payload.get("source", "both")).strip().lower()
+    q_count = len(MEMORY_QUEUE) + _db_queue_count()
+
+    if source == "supabase":
+        try:
+            res = supabase_action(payload)
+            res["queue_count"] = len(MEMORY_QUEUE) + _db_queue_count()
+            return jsonify(res)
+        except Exception as e:
+            q_count = enqueue_payload(payload) + _db_queue_count()
+            return jsonify({"ok": False, "queued": True, "queue_count": q_count, "error": str(e)})
+
+    if source == "sheets":
+        try:
+            res = send_to_sheets(payload)
+            res["queue_count"] = q_count
+            return jsonify(res)
+        except Exception as e:
+            q_count = enqueue_payload(payload) + _db_queue_count()
+            return jsonify({"ok": False, "queued": True, "queue_count": q_count, "error": str(e)})
+
+    if source == "logo":
+        try:
+            res = send_to_logo(payload)
+            res["queue_count"] = q_count
+            return jsonify(res)
+        except Exception as e:
+            q_count = enqueue_payload(payload) + _db_queue_count()
+            return jsonify({"ok": False, "queued": True, "queue_count": q_count, "error": str(e)})
+
+    supa_res = {"ok": False}
+    try:
+        supa_res = supabase_action(payload)
+    except Exception as e:
+        supa_res = {"ok": False, "error": str(e)}
+
+    if isinstance(supa_res, dict) and supa_res.get("ok"):
+        try:
+            send_to_sheets(payload)
+        except Exception:
+            pass
+        if logo_configured():
+            try:
+                send_to_logo(payload)
+            except Exception:
+                pass
+        supa_res["queue_count"] = len(MEMORY_QUEUE) + _db_queue_count()
+        return jsonify(supa_res)
+
+    sheets_res, logo_res = {"ok": False}, {"ok": False}
+    try:
+        sheets_res = send_to_sheets(payload)
+    except Exception as e:
+        sheets_res = {"ok": False, "error": str(e)}
+    if logo_configured():
+        try:
+            logo_res = send_to_logo(payload)
+        except Exception as e:
+            logo_res = {"ok": False, "error": str(e)}
+
+    for candidate in (logo_res, sheets_res):
+        if isinstance(candidate, dict) and candidate.get("ok"):
+            candidate["queue_count"] = len(MEMORY_QUEUE) + _db_queue_count()
+            return jsonify(candidate)
+
+    err_msg = supa_res.get("error") or logo_res.get("error") or sheets_res.get("error") or "Ürün bulunamadı"
+    return jsonify({"ok": False, "error": err_msg, "queue_count": len(MEMORY_QUEUE) + _db_queue_count()})
+
+
+def api_customers():
+    try:
+        if request.method == "POST":
+            return jsonify(add_customer(request.get_json(force=True) or {}))
+        return jsonify({"ok": True, "customers": fetch_customers()})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)})
+
+
+def api_orders():
+    try:
+        data = fetch_orders()
+        data["ok"] = True
+        return jsonify(data)
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)})
+
+
+def api_order_status():
+    body = request.get_json(force=True) or {}
+    try:
+        return jsonify(update_order_status(body.get("id"), body.get("status") or "Teslim Edildi"))
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)})
+
+
+def api_finance():
+    try:
+        if request.method == "POST":
+            return jsonify(add_payment(request.get_json(force=True) or {}))
+        data = fetch_payments_and_ledger()
+        data["ok"] = True
+        return jsonify(data)
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)})
+
+
+def api_sync():
+    synced, remaining = 0, []
+    for entry in MEMORY_QUEUE:
+        try:
+            payload = normalize_payload_code(entry.get("payload") or {})
+            res = supabase_action(payload)
+            if res.get("ok"):
+                synced += 1
+            else:
+                remaining.append(entry)
+        except Exception:
+            remaining.append(entry)
+    MEMORY_QUEUE[:] = remaining
+    return jsonify({"ok": True, "synced": synced, "queue_count": len(remaining) + _db_queue_count()})
+
+
+def api_sync_to_supabase():
+    try:
+        s_items = fetch_sheets_items()
+        conn = get_pg_conn()
+        synced = 0
+        ref_batch = f"SYNC-{random.randint(100000, 999999)}"
+        try:
+            with conn:
+                with conn.cursor() as cur:
+                    _ensure_queue_and_ledger_tables(cur)
+                    for it in s_items:
+                        code = clean_code(it.get("stok_kodu") or it.get("barcode"))
+                        name = str(it.get("name") or "").strip()
+                        if not code or not name:
+                            continue
+                        cat = str(it.get("category") or "LED Aydınlatma").strip()
+                        unit = str(it.get("unit") or "Adet").strip()
+                        shelf = str(it.get("shelf") or "").strip()
+                        stock = int(round(num_val(it.get("stock", 0))))
+                        price = num_val(it.get("price", 0))
+                        cur.execute("SELECT id FROM b2b_urunler WHERE LOWER(TRIM(stok_kodu)) = LOWER(%s)", (code,))
+                        existing = cur.fetchone()
+                        if existing:
+                            urun_id = existing[0]
+                            cur.execute("""
+                                UPDATE b2b_urunler
+                                SET urun_adi=%s, kategori=%s, seri=%s, stok_adedi=%s, birim=%s,
+                                    liste_fiyati = CASE WHEN %s > 0 THEN %s ELSE liste_fiyati END
+                                WHERE id=%s
+                            """, (name, cat, shelf, stock, unit, price, price, urun_id))
+                            _write_stock_move_and_logo_queue(
+                                cur, urun_id, "SHEETS_SYNC_GUNCELLE", 0, price, f"{ref_batch}-{urun_id}",
+                                "Google Sheets -> Supabase senkronizasyon güncellemesi",
+                                "MALZEME_KART_GUNCELLE",
+                                {"stok_kodu": code, "urun_adi": name, "stok": stock, "fiyat": price},
+                            )
+                        else:
+                            cur.execute("""
+                                INSERT INTO b2b_urunler (stok_kodu, urun_adi, kategori, seri, liste_fiyati, stok_adedi, birim)
+                                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                                RETURNING id
+                            """, (code, name, cat, shelf, price, stock, unit))
+                            urun_id = cur.fetchone()[0]
+                            _write_stock_move_and_logo_queue(
+                                cur, urun_id, "SHEETS_SYNC_EKLE", stock, price, f"{ref_batch}-{urun_id}",
+                                "Google Sheets -> Supabase yeni kart aktarımı",
+                                "MALZEME_KART_EKLE",
+                                {"stok_kodu": code, "urun_adi": name, "stok": stock, "fiyat": price},
+                            )
+                        synced += 1
+            return jsonify({"ok": True, "synced": synced})
+        finally:
+            conn.close()
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)})
+
+
+def _agent_authorized():
+    if not LOGO_AGENT_KEY:
+        return True
+    token = (request.headers.get("X-Logo-Agent-Key") or "").strip()
+    return token == LOGO_AGENT_KEY
+
+
+def api_logo_queue():
+    if not _agent_authorized():
+        return jsonify({"ok": False, "error": "Unauthorized"}), 401
+    limit = max(1, min(200, int(request.args.get("limit", 50) or 50)))
+    conn = get_pg_conn()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute("""
+                SELECT id, kaynak_tablo, kaynak_id, islem_tipi, payload_json, durum, deneme_sayisi, olusturma_tarihi
+                FROM b2b_logo_kuyrugu
+                WHERE durum = 'bekliyor'
+                ORDER BY id ASC
+                LIMIT %s
+            """, (limit,))
+            rows = cur.fetchall()
+            return jsonify({"ok": True, "items": rows})
+    finally:
+        conn.close()
+
+
+def api_logo_queue_ack():
+    if not _agent_authorized():
+        return jsonify({"ok": False, "error": "Unauthorized"}), 401
+    body = request.get_json(force=True) or {}
+    qid = body.get("id")
+    ok = bool(body.get("ok", True))
+    err = str(body.get("error") or "")[:500]
+    if not qid:
+        return jsonify({"ok": False, "error": "id zorunlu"}), 400
+    conn = get_pg_conn()
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                if ok:
+                    cur.execute("""
+                        UPDATE b2b_logo_kuyrugu
+                        SET durum='aktarildi', hata_mesaji=NULL, aktarim_tarihi=CURRENT_TIMESTAMP
+                        WHERE id=%s
+                    """, (int(qid),))
+                else:
+                    cur.execute("""
+                        UPDATE b2b_logo_kuyrugu
+                        SET durum='hata', hata_mesaji=%s, deneme_sayisi=deneme_sayisi+1
+                        WHERE id=%s
+                    """, (err, int(qid)))
+        return jsonify({"ok": True})
+    finally:
+        conn.close()
+
+
+def register_barkod_to_blueprint(bp):
+    bp.add_url_rule("/barkod", endpoint="barkod_page", view_func=barkod_page, methods=["GET"])
+    bp.add_url_rule("/barkod/", endpoint="barkod_page_slash", view_func=barkod_page, methods=["GET"])
+    bp.add_url_rule("/barkod/api/list", endpoint="barkod_api_list", view_func=api_list, methods=["GET"])
+    bp.add_url_rule("/barkod/api/action", endpoint="barkod_api_action", view_func=api_action, methods=["POST"])
+    bp.add_url_rule("/barkod/api/customers", endpoint="barkod_api_customers", view_func=api_customers, methods=["GET", "POST"])
+    bp.add_url_rule("/barkod/api/orders", endpoint="barkod_api_orders", view_func=api_orders, methods=["GET"])
+    bp.add_url_rule("/barkod/api/orders/status", endpoint="barkod_api_order_status", view_func=api_order_status, methods=["POST"])
+    bp.add_url_rule("/barkod/api/finance", endpoint="barkod_api_finance", view_func=api_finance, methods=["GET", "POST"])
+    bp.add_url_rule("/barkod/api/sync", endpoint="barkod_api_sync", view_func=api_sync, methods=["POST"])
+    bp.add_url_rule("/barkod/api/sync-to-supabase", endpoint="barkod_api_sync_to_supabase", view_func=api_sync_to_supabase, methods=["POST"])
+    bp.add_url_rule("/barkod/api/logo-queue", endpoint="barkod_api_logo_queue", view_func=api_logo_queue, methods=["GET"])
+    bp.add_url_rule("/barkod/api/logo-queue/ack", endpoint="barkod_api_logo_queue_ack", view_func=api_logo_queue_ack, methods=["POST"])
