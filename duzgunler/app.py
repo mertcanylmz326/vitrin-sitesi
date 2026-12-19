@@ -38,6 +38,20 @@ DZG_ADMIN_USER = os.environ.get("DZG_ADMIN_USER", "").strip()
 DZG_ADMIN_PASS = os.environ.get("DZG_ADMIN_PASS", "").strip()
 DZG_ADMIN_ENABLED = bool(DZG_ADMIN_USER and DZG_ADMIN_PASS)
 KDV_ORANI = 0.20
+VALID_BAYI_DURUMLARI = {"aktif", "beklemede", "pasif"}
+
+
+def _normalize_bayi_durum(durum: str) -> str:
+    val = (durum or "aktif").strip().lower()
+    return val if val in VALID_BAYI_DURUMLARI else "aktif"
+
+
+def _normalize_iskonto(raw) -> float:
+    try:
+        val = float(str(raw if raw is not None else 15).strip().replace(",", "."))
+    except (TypeError, ValueError):
+        val = 15.0
+    return round(max(0.0, min(80.0, val)), 2)
 
 
 def _get_csrf_token() -> str:
@@ -668,7 +682,7 @@ def b2b_giris():
         bayi = cur.fetchone()
 
         if bayi and check_password_hash(bayi["sifre_hash"], sifre):
-            if bayi["durum"] != "aktif":
+            if _normalize_bayi_durum(bayi["durum"]) != "aktif":
                 flash("Bayilik başvurunuz henüz onay aşamasındadır.", "warning")
                 return redirect(url_for("duzgunler.index"))
 
@@ -943,7 +957,7 @@ def siparis_ver():
         merkez_row = cur.fetchone()
         merkez_depo_id = merkez_row["id"] if merkez_row else None
 
-        iskonto = float(bayi_row["iskonto_orani"] or 0)
+        iskonto = _normalize_iskonto(bayi_row["iskonto_orani"])
         carpan = (100.0 - iskonto) / 100.0
 
         hazir_kalemler = []
@@ -1331,8 +1345,8 @@ def barkod_demo():
 @duzgunler_bp.route("/plasiyer/bayi-guncelle/<int:bayi_id>", methods=["POST"])
 @login_required(role="plasiyer")
 def bayi_guncelle(bayi_id):
-    iskonto = request.form.get("iskonto_orani", 15)
-    durum = request.form.get("durum", "aktif")
+    iskonto = _normalize_iskonto(request.form.get("iskonto_orani", 15))
+    durum = _normalize_bayi_durum(request.form.get("durum", "aktif"))
     conn = None
     cur = None
     try:
@@ -1474,7 +1488,7 @@ def admin_panel():
     conn.close()
 
     toplam_ciro = sum(float(s["toplam_tutar"] or 0) for s in siparisler if s["durum"] != "İptal")
-    bekleyen_basvurular = [b for b in bayiler if b["durum"] == "beklemede"]
+    bekleyen_basvurular = [b for b in bayiler if _normalize_bayi_durum(b["durum"]) == "beklemede"]
     yeni_formlar = [f for f in formlar if f["durum"] == "yeni"]
 
     cari_mutabakat = []
@@ -1627,8 +1641,8 @@ def admin_bayi_odeme_durum(odeme_id):
 @duzgunler_bp.route("/admin/bayi/<int:bayi_id>/guncelle", methods=["POST"])
 @dzg_admin_required
 def admin_bayi_guncelle(bayi_id):
-    iskonto = request.form.get("iskonto_orani", 15)
-    durum = request.form.get("durum", "aktif")
+    iskonto = _normalize_iskonto(request.form.get("iskonto_orani", 15))
+    durum = _normalize_bayi_durum(request.form.get("durum", "aktif"))
     yeni_sifre = request.form.get("yeni_sifre", "").strip()
     sekme = request.form.get("sekme", "musteriler")
     conn = None
