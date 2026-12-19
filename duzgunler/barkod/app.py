@@ -692,7 +692,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <option value="logo">Logo Tiger Edge</option>
       </select>
       <button class="amber" onclick="syncSheetsToSupabase()">Sheets → Supabase</button>
-      <button class="gray" onclick="syncOfflineQueue()">LOGO Kuyruk (<span id="hdrQueue">0</span>)</button>
+      <button class="gray" onclick="syncOfflineQueue()">Logo Kuyruk (<span id="hdrQueue">0</span>)</button>
       <button class="gray" onclick="toggleTheme()">Tema</button>
       <button class="gray" onclick="refreshAll()">Yenile</button>
     </div>
@@ -1107,7 +1107,15 @@ async function doAddPayment() {
 async function syncOfflineQueue() {
   const res = await fetch(API_BASE + "/sync", { method: "POST", headers: postHeaders() }), data = await res.json();
   updateKpis(data.queue_count || 0);
-  if (data.synced > 0) { beep(true); alert(data.synced + " bekleyen işlem aktarıldı."); await loadList(); } else { alert("Kuyrukta bekleyen işlem yok."); }
+  if (data.synced > 0) {
+    beep(true);
+    alert(data.synced + " bekleyen işlem aktarıldı.");
+    await loadList();
+  } else if ((data.logo_queue_count || 0) > 0) {
+    alert("RAM kuyruğu boş; Logo kuyruğunda bekleyen kayıt var: " + data.logo_queue_count);
+  } else {
+    alert("Kuyrukta bekleyen işlem yok.");
+  }
 }
 async function syncSheetsToSupabase() {
   if (!confirm("Google Sheets (Urunler) kayıtları Supabase b2b_urunler tablosuna aktarılsın/güncellensin mi?")) return;
@@ -1292,7 +1300,13 @@ def api_sync():
         except Exception:
             remaining.append(entry)
     MEMORY_QUEUE[:] = remaining
-    return jsonify({"ok": True, "synced": synced, "queue_count": len(remaining) + _db_queue_count()})
+    logo_queue_count = _db_queue_count()
+    return jsonify({
+        "ok": True,
+        "synced": synced,
+        "logo_queue_count": logo_queue_count,
+        "queue_count": len(remaining) + logo_queue_count,
+    })
 
 
 def api_sync_to_supabase():
