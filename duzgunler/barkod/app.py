@@ -692,7 +692,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <option value="logo">Logo Tiger Edge</option>
       </select>
       <button class="amber" onclick="syncSheetsToSupabase()">Sheets → Supabase</button>
-      <button class="gray" onclick="syncOfflineQueue()">Kuyruk (<span id="hdrQueue">0</span>)</button>
+      <button class="gray" onclick="syncOfflineQueue()">LOGO Kuyruk (<span id="hdrQueue">0</span>)</button>
       <button class="gray" onclick="toggleTheme()">Tema</button>
       <button class="gray" onclick="refreshAll()">Yenile</button>
     </div>
