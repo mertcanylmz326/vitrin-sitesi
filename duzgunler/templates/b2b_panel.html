@@ -139,7 +139,7 @@
     {% elif sekme == 'urunler' %}
       <div class="space-y-6">
         <div class="flex flex-wrap items-center justify-between gap-4">
-          <h2 class="text-2xl font-bold text-white">Bayi Ürünleri & Kalemli Sipariş</h2>
+          <h2 class="text-2xl font-bold text-white">Bayi Ürünleri &amp; Kalemli Sipariş</h2>
 
           <div class="flex flex-wrap items-center gap-2">
             <input id="urunAramaInput" type="text" oninput="urunleriFiltrele()" placeholder="Ürün veya stok kodu ara..."
@@ -188,6 +188,11 @@
                  data-kategori="{{ (u.kategori or '')|lower }}"
                  data-stok="{{ u.stok_adedi or 0 }}">
               <div>
+                {% if u.gorsel_url %}
+                  <div class="mb-3 rounded-lg bg-slate-900 border border-slate-800 p-2 flex items-center justify-center h-36">
+                    <img src="{{ u.gorsel_url }}" alt="{{ u.urun_adi }}" class="max-h-full max-w-full object-contain">
+                  </div>
+                {% endif %}
                 <div class="flex items-center justify-between text-xs text-slate-400">
                   <span class="font-mono text-amber-400">{{ u.stok_kodu }}</span>
                   <span class="{{ 'text-emerald-400' if (u.stok_adedi or 0) > 0 else 'text-rose-400' }}">
@@ -231,7 +236,7 @@
     {% elif sekme == 'siparislerim' %}
       <div class="space-y-6">
         <div class="flex items-center justify-between">
-          <h2 class="text-2xl font-bold text-white">Siparişlerim & Sipariş Detayları</h2>
+          <h2 class="text-2xl font-bold text-white">Siparişlerim &amp; Sipariş Detayları</h2>
           <button type="button" onclick="window.print()" class="no-print px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200">
             Siparişleri Yazdır
           </button>
@@ -382,6 +387,7 @@
           <table id="katalogTablo" class="dzg-table w-full text-sm text-left">
             <thead>
               <tr>
+                <th>Görsel</th>
                 <th>Stok Kodu</th>
                 <th>Ürün Adı</th>
                 <th>Kategori / Seri</th>
@@ -396,6 +402,12 @@
                 <tr class="katalog-satir"
                     data-kategori="{{ (u.kategori or '')|lower }}"
                     data-stok="{{ u.stok_adedi or 0 }}">
+                  <td class="w-16">
+                    {% if u.gorsel_url %}
+                      <img src="{{ u.gorsel_url }}" alt="{{ u.urun_adi }}"
+                           class="w-11 h-11 object-contain rounded-lg bg-slate-900 border border-slate-700 p-1">
+                    {% endif %}
+                  </td>
                   <td class="font-mono text-xs text-amber-400">{{ u.stok_kodu }}</td>
                   <td class="font-medium text-white">{{ u.urun_adi }}</td>
                   <td class="text-xs text-slate-400">{{ u.kategori }} {% if u.seri %}• {{ u.seri }}{% endif %}</td>
