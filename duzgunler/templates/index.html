@@ -269,9 +269,22 @@
                         <span class="sc-code">{{ u.stok_kodu }}</span>
                         <span class="sc-cat">{{ u.kategori }}</span>
                     </div>
+                    {% if u.gorsel_url %}
+                    <div class="sc-img-wrap" style="height: 140px; display: flex; align-items: center; justify-content: center; margin: 12px 0; border-radius: 10px; background: rgba(15, 23, 42, 0.55); padding: 10px; overflow: hidden;">
+                        <img src="{{ u.gorsel_url }}"
+                             alt="{{ u.urun_adi }}"
+                             loading="lazy"
+                             onerror="this.parentElement.style.display='none'; this.parentElement.nextElementSibling.style.display='flex';"
+                             style="max-height: 100%; max-width: 100%; object-fit: contain;">
+                    </div>
+                    <div class="sc-icon" style="display: none;">
+                        <i class="fa-solid fa-{{ u.gorsel_ikon or 'bolt' }}"></i>
+                    </div>
+                    {% else %}
                     <div class="sc-icon">
                         <i class="fa-solid fa-{{ u.gorsel_ikon or 'bolt' }}"></i>
                     </div>
+                    {% endif %}
                     <h3>{{ u.urun_adi }}</h3>
                     <p class="sc-desc">{{ u.aciklama }}</p>
                     <div class="sc-footer">
