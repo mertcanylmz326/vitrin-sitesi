@@ -5,10 +5,12 @@ import json
 import os
 import random
 import secrets
+import uuid
 from functools import wraps
 from urllib.parse import urlparse
 import psycopg2
 from psycopg2.extras import RealDictCursor
+import requests
 from flask import (
     Blueprint,
     Flask,
@@ -24,6 +26,7 @@ from flask import (
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import generate_password_hash, check_password_hash
+from werkzeug.utils import secure_filename
 
 duzgunler_bp = Blueprint(
     "duzgunler",
@@ -39,6 +42,17 @@ DZG_ADMIN_PASS = os.environ.get("DZG_ADMIN_PASS", "").strip()
 DZG_ADMIN_ENABLED = bool(DZG_ADMIN_USER and DZG_ADMIN_PASS)
 KDV_ORANI = 0.20
 VALID_BAYI_DURUMLARI = {"aktif", "beklemede", "pasif"}
+
+SUPABASE_URL = (os.environ.get("SUPABASE_URL") or "").strip().rstrip("/")
+SUPABASE_SERVICE_KEY = (
+    os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
+    or os.environ.get("SUPABASE_SERVICE_KEY")
+    or os.environ.get("SUPABASE_ANON_KEY")
+    or ""
+).strip()
+URUN_GORSEL_BUCKET = (os.environ.get("DZG_URUN_BUCKET") or "urun-gorselleri").strip()
+IZINLI_GORSEL_UZANTILAR = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+MAX_GORSEL_BOYUT = 5 * 1024 * 1024
 
 
 def _normalize_bayi_durum(durum: str) -> str:
@@ -104,6 +118,49 @@ def get_db_connection():
         sslmode=sslmode,
         connect_timeout=10,
     )
+
+
+def _urun_gorseli_yukle(file_storage) -> str:
+    """Yüklenen ürün görselini Supabase Storage bucket'ına yükler ve public URL döner."""
+    if not file_storage or not file_storage.filename:
+        return ""
+
+    safe_name = secure_filename(file_storage.filename)
+    ext = os.path.splitext(safe_name)[1].lower()
+    if ext not in IZINLI_GORSEL_UZANTILAR:
+        raise ValueError("Desteklenmeyen görsel formatı (PNG, JPG, WEBP, GIF kullanın).")
+
+    data = file_storage.read()
+    if not data:
+        raise ValueError("Görsel dosyası boş.")
+    if len(data) > MAX_GORSEL_BOYUT:
+        raise ValueError("Görsel boyutu 5 MB sınırını aşıyor.")
+
+    if SUPABASE_URL and SUPABASE_SERVICE_KEY:
+        object_path = f"duzgunler/{uuid.uuid4().hex}{ext}"
+        upload_url = f"{SUPABASE_URL}/storage/v1/object/{URUN_GORSEL_BUCKET}/{object_path}"
+        content_type = file_storage.mimetype or "application/octet-stream"
+        resp = requests.post(
+            upload_url,
+            headers={
+                "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}",
+                "apikey": SUPABASE_SERVICE_KEY,
+                "Content-Type": content_type,
+                "x-upsert": "true",
+            },
+            data=data,
+            timeout=20,
+        )
+        if resp.status_code not in (200, 201):
+            raise RuntimeError(f"Storage yükleme hatası ({resp.status_code}): {resp.text[:200]}")
+        return f"{SUPABASE_URL}/storage/v1/object/public/{URUN_GORSEL_BUCKET}/{object_path}"
+
+    local_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "uploads", "urunler")
+    os.makedirs(local_dir, exist_ok=True)
+    fname = f"{uuid.uuid4().hex}{ext}"
+    with open(os.path.join(local_dir, fname), "wb") as f:
+        f.write(data)
+    return url_for("duzgunler.static", filename=f"uploads/urunler/{fname}")
 
 
 def _logo_kuyruga_ekle(cur, kaynak_tablo, kaynak_id, islem_tipi, payload: dict):
@@ -289,9 +346,11 @@ def init_db():
                 stok_adedi INTEGER DEFAULT 100,
                 birim VARCHAR(20) DEFAULT 'Adet',
                 gorsel_ikon VARCHAR(50) DEFAULT 'bolt',
+                gorsel_url TEXT,
                 aciklama TEXT
             );
         """)
+        cur.execute("ALTER TABLE b2b_urunler ADD COLUMN IF NOT EXISTS gorsel_url TEXT;")
 
         cur.execute("""
             CREATE TABLE IF NOT EXISTS b2b_depolar (
@@ -499,16 +558,16 @@ def init_db():
         cur.execute("SELECT COUNT(*) AS cnt FROM b2b_urunler")
         if cur.fetchone()["cnt"] == 0:
             sample_products = [
-                ("DZG-ANA-101", "Viko Karre Beyaz Topraklı Priz", "Anahtar & Priz", "Karre Serisi", 84.50, 1250, "Adet", "plug", "Çocuk korumalı, sıva altı modüler topraklı priz."),
-                ("DZG-LED-204", "Düzgünler 36W Sıva Üstü LED Panel (6500K)", "LED Aydınlatma", "ProLine LED", 345.00, 480, "Adet", "lightbulb", "Yüksek lümen verimliliği, alüminyum kasa, 2 yıl garantili."),
-                ("DZG-SIG-309", "Siemens 1x16A B Tipi Otomatik Sigorta", "Şalt & Pano", "Sentron", 168.00, 820, "Adet", "shield-halved", "6kA kesme kapasiteli, DIN ray montajına uygun."),
-                ("DZG-KAB-412", "Öznur 3x2.5 NYM Antigron Kablo (100m Top)", "Kablo Grupları", "TSE Belgeli", 3890.00, 145, "Top", "bolt", "Tam bakır iletken, PVC izolasyonlu tesisat kablosu."),
-                ("DZG-END-505", "3x32A IP67 Kauçuk Makine Fişi (Eğik)", "Endüstriyel Ürünler", "HeavyDuty", 295.00, 310, "Adet", "industry", "Suya ve toza tam dayanıklı ağır hizmet tipi sanayi fişi."),
-                ("DZG-DIA-602", "Audio 7 İnç Renkli Görüntülü Diafon Seti", "Zayıf Akım & Diafon", "SmartHome", 4650.00, 95, "Set", "video", "Handsfree konuşma, kapı otomatiği kontrolü ve şık cam panel."),
+                ("DZG-ANA-101", "Viko Karre Beyaz Topraklı Priz", "Anahtar & Priz", "Karre Serisi", 84.50, 1250, "Adet", "plug", None, "Çocuk korumalı, sıva altı modüler topraklı priz."),
+                ("DZG-LED-204", "Düzgünler 36W Sıva Üstü LED Panel (6500K)", "LED Aydınlatma", "ProLine LED", 345.00, 480, "Adet", "lightbulb", None, "Yüksek lümen verimliliği, alüminyum kasa, 2 yıl garantili."),
+                ("DZG-SIG-309", "Siemens 1x16A B Tipi Otomatik Sigorta", "Şalt & Pano", "Sentron", 168.00, 820, "Adet", "shield-halved", None, "6kA kesme kapasiteli, DIN ray montajına uygun."),
+                ("DZG-KAB-412", "Öznur 3x2.5 NYM Antigron Kablo (100m Top)", "Kablo Grupları", "TSE Belgeli", 3890.00, 145, "Top", "bolt", None, "Tam bakır iletken, PVC izolasyonlu tesisat kablosu."),
+                ("DZG-END-505", "3x32A IP67 Kauçuk Makine Fişi (Eğik)", "Endüstriyel Ürünler", "HeavyDuty", 295.00, 310, "Adet", "industry", None, "Suya ve toza tam dayanıklı ağır hizmet tipi sanayi fişi."),
+                ("DZG-DIA-602", "Audio 7 İnç Renkli Görüntülü Diafon Seti", "Zayıf Akım & Diafon", "SmartHome", 4650.00, 95, "Set", "video", None, "Handsfree konuşma, kapı otomatiği kontrolü ve şık cam panel."),
             ]
             cur.executemany("""
-                INSERT INTO b2b_urunler (stok_kodu, urun_adi, kategori, seri, liste_fiyati, stok_adedi, birim, gorsel_ikon, aciklama)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                INSERT INTO b2b_urunler (stok_kodu, urun_adi, kategori, seri, liste_fiyati, stok_adedi, birim, gorsel_ikon, gorsel_url, aciklama)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """, sample_products)
 
         cur.execute("SELECT id, stok_kodu, birim FROM b2b_urunler")
@@ -1709,6 +1768,7 @@ def admin_urun_ekle():
     stok_adedi = request.form.get("stok_adedi", "0").strip()
     birim = request.form.get("birim", "Adet").strip()
     gorsel_ikon = request.form.get("gorsel_ikon", "bolt").strip() or "bolt"
+    gorsel_url_form = request.form.get("gorsel_url", "").strip()
     aciklama = request.form.get("aciklama", "").strip()
     barkod = request.form.get("barkod", "").strip() or stok_kodu
 
@@ -1719,13 +1779,19 @@ def admin_urun_ekle():
     conn = None
     cur = None
     try:
+        gorsel_dosya = request.files.get("gorsel_dosya")
+        if gorsel_dosya and gorsel_dosya.filename:
+            gorsel_url = _urun_gorseli_yukle(gorsel_dosya)
+        else:
+            gorsel_url = gorsel_url_form or None
+
         conn = get_db_connection()
         cur = conn.cursor()
         cur.execute("""
-            INSERT INTO b2b_urunler (stok_kodu, urun_adi, kategori, seri, liste_fiyati, stok_adedi, birim, gorsel_ikon, aciklama)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            INSERT INTO b2b_urunler (stok_kodu, urun_adi, kategori, seri, liste_fiyati, stok_adedi, birim, gorsel_ikon, gorsel_url, aciklama)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             RETURNING id
-        """, (stok_kodu, urun_adi, kategori, seri, float(liste_fiyati), int(stok_adedi), birim, gorsel_ikon, aciklama))
+        """, (stok_kodu, urun_adi, kategori, seri, float(liste_fiyati), int(stok_adedi), birim, gorsel_ikon, gorsel_url, aciklama))
         urun_id = cur.fetchone()["id"]
         cur.execute("""
             INSERT INTO b2b_barkodlar (urun_id, barkod, birim, carpan)
@@ -1751,17 +1817,36 @@ def admin_urun_ekle():
 def admin_urun_guncelle(urun_id):
     liste_fiyati = request.form.get("liste_fiyati", "0").strip()
     stok_adedi = request.form.get("stok_adedi", "0").strip()
+    gorsel_url_form = request.form.get("gorsel_url", "").strip()
+    gorsel_sil = request.form.get("gorsel_sil") == "1"
+
     conn = None
     cur = None
     try:
         conn = get_db_connection()
         cur = conn.cursor()
+        cur.execute("SELECT gorsel_url FROM b2b_urunler WHERE id = %s", (urun_id,))
+        mevcut = cur.fetchone()
+        if not mevcut:
+            flash("Ürün bulunamadı.", "danger")
+            return _admin_redirect("katalog")
+
+        gorsel_dosya = request.files.get("gorsel_dosya")
+        if gorsel_sil:
+            yeni_gorsel_url = None
+        elif gorsel_dosya and gorsel_dosya.filename:
+            yeni_gorsel_url = _urun_gorseli_yukle(gorsel_dosya)
+        elif gorsel_url_form:
+            yeni_gorsel_url = gorsel_url_form
+        else:
+            yeni_gorsel_url = mevcut.get("gorsel_url")
+
         cur.execute(
-            "UPDATE b2b_urunler SET liste_fiyati = %s, stok_adedi = %s WHERE id = %s",
-            (float(liste_fiyati), int(stok_adedi), urun_id),
+            "UPDATE b2b_urunler SET liste_fiyati = %s, stok_adedi = %s, gorsel_url = %s WHERE id = %s",
+            (float(liste_fiyati), int(stok_adedi), yeni_gorsel_url, urun_id),
         )
         conn.commit()
-        flash("Ürün fiyat ve stok bilgisi güncellendi.", "success")
+        flash("Ürün fiyat, stok ve görsel bilgisi güncellendi.", "success")
     except Exception as e:
         if conn:
             conn.rollback()
