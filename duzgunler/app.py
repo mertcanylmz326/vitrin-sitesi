@@ -2256,7 +2256,7 @@ def _load_barkod_modules():
     panel_path = os.path.join(barkod_dir, "panel_bp.py")
     queue_path = os.path.join(barkod_dir, "barkod_queue_ext.py")
     if not os.path.exists(panel_path):
-        return None, None
+        raise FileNotFoundError(f"panel_bp.py bulunamadı: {panel_path}")
 
     if barkod_dir not in sys.path:
         sys.path.insert(0, barkod_dir)
@@ -2275,8 +2275,14 @@ def _load_barkod_modules():
 
 
 def _attach_barkod_to_app(flask_app):
-    panel_mod, queue_mod = _load_barkod_modules()
-    if not panel_mod:
+    try:
+        panel_mod, queue_mod = _load_barkod_modules()
+    except Exception as exc:
+        print(f"[DZG-BARKOD] modul yukleme hatasi: {exc}")
+        return
+
+    if not panel_mod or not hasattr(panel_mod, "barkod_panel_bp"):
+        print("[DZG-BARKOD] barkod_panel_bp bulunamadi.")
         return
 
     bp = panel_mod.barkod_panel_bp
@@ -2287,8 +2293,10 @@ def _attach_barkod_to_app(flask_app):
     if hasattr(panel_mod, "init_barkod_panel"):
         if "duzgunler_barkod_login" not in flask_app.view_functions:
             panel_mod.init_barkod_panel(flask_app)
+            print(f"[DZG-BARKOD] init_barkod_panel baglandi (prefix={bp.url_prefix})")
     elif bp.name not in flask_app.blueprints:
         flask_app.register_blueprint(bp)
+        print(f"[DZG-BARKOD] blueprint kaydedildi (name={bp.name}, prefix={bp.url_prefix})")
 
 
 def init_duzgunler_app(flask_app):
