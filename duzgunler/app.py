@@ -6,6 +6,7 @@ import json
 import os
 import random
 import secrets
+import sys
 import uuid
 from functools import wraps
 from urllib.parse import urlparse
@@ -36,7 +37,7 @@ duzgunler_bp = Blueprint(
     url_prefix="/duzgunler",
     template_folder="templates",
     static_folder="static",
-    static_url_path="/duzgunler/static",
+    static_url_path="/static",
 )
 
 DZG_ADMIN_USER = os.environ.get("DZG_ADMIN_USER", "").strip()
@@ -1149,7 +1150,6 @@ def siparis_ver():
 
 @duzgunler_bp.route("/api/b2c-siparis", methods=["POST"])
 def api_b2c_siparis():
-    """B2C vitrinden giriş yapmadan hızlı sipariş: tek stoktan düşer, hareket ve Logo kuyruğuna yazar."""
     data = request.get_json(silent=True) or {}
     ad_soyad = (data.get("ad_soyad") or "").strip()[:150]
     telefon = (data.get("telefon") or "").strip()[:40]
@@ -1600,6 +1600,8 @@ def admin_barkod_sifre():
     barkod_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "barkod")
     auth_path = os.path.join(barkod_dir, "barkod_auth.py")
     try:
+        if barkod_dir not in sys.path:
+            sys.path.insert(0, barkod_dir)
         spec = importlib.util.spec_from_file_location("dzg_barkod_auth_admin", auth_path)
         auth_mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(auth_mod)
@@ -2256,6 +2258,9 @@ def _load_barkod_modules():
     if not os.path.exists(panel_path):
         return None, None
 
+    if barkod_dir not in sys.path:
+        sys.path.insert(0, barkod_dir)
+
     spec_p = importlib.util.spec_from_file_location("dzg_barkod_panel_bp", panel_path)
     panel_mod = importlib.util.module_from_spec(spec_p)
     spec_p.loader.exec_module(panel_mod)
@@ -2286,6 +2291,12 @@ def _attach_barkod_to_app(flask_app):
         flask_app.register_blueprint(bp)
 
 
+def init_duzgunler_app(flask_app):
+    if "duzgunler" not in flask_app.blueprints:
+        flask_app.register_blueprint(duzgunler_bp)
+    _attach_barkod_to_app(flask_app)
+
+
 def create_standalone_app():
     flask_app = Flask(
         __name__,
@@ -2303,8 +2314,7 @@ def create_standalone_app():
         SESSION_COOKIE_SAMESITE="Lax",
         SESSION_COOKIE_SECURE=bool(os.environ.get("RENDER")) or os.environ.get("SESSION_COOKIE_SECURE") == "1",
     )
-    flask_app.register_blueprint(duzgunler_bp)
-    _attach_barkod_to_app(flask_app)
+    init_duzgunler_app(flask_app)
 
     @flask_app.route("/")
     def _root_to_duzgunler():
