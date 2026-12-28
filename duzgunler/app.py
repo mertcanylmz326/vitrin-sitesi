@@ -1,5 +1,6 @@
 import csv
 import hmac
+import importlib.util
 import io
 import json
 import os
@@ -8,6 +9,7 @@ import secrets
 import uuid
 from functools import wraps
 from urllib.parse import urlparse
+
 import psycopg2
 from psycopg2.extras import RealDictCursor
 import requests
@@ -1280,7 +1282,6 @@ def api_b2c_siparis():
 @duzgunler_bp.route("/api/barkod-islem", methods=["POST"])
 @login_required()
 def api_barkod_islem():
-    """Barkod okutarak MAL_KABUL, SATIS, SAYIM veya TRANSFER işlemlerini tek stok havuzunda işler."""
     data = request.get_json(silent=True) or {}
     islem = (data.get("islem") or "").strip().upper()
     barkod = (data.get("barkod") or "").strip()
@@ -1375,7 +1376,6 @@ def api_barkod_islem():
 @duzgunler_bp.route("/barkod-demo")
 @login_required()
 def barkod_demo():
-    """Müşteri demosu için sade Barkod/Depo/Sayım test ekranı."""
     conn = get_db_connection()
     cur = conn.cursor()
     cur.execute("SELECT id, stok_kodu, urun_adi, stok_adedi, birim FROM b2b_urunler ORDER BY id ASC LIMIT 50")
@@ -1587,6 +1587,27 @@ def admin_panel():
         db_tanimli=bool(DATABASE_URL),
         kdv_orani=KDV_ORANI,
     )
+
+
+@duzgunler_bp.route("/admin/barkod-sifre", methods=["POST"])
+@dzg_admin_required
+def admin_barkod_sifre():
+    yeni_sifre = (request.form.get("yeni_sifre") or "").strip()
+    if len(yeni_sifre) < 4:
+        flash("Barkod paneli şifresi en az 4 karakter olmalıdır.", "danger")
+        return _admin_redirect("araclar")
+
+    barkod_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "barkod")
+    auth_path = os.path.join(barkod_dir, "barkod_auth.py")
+    try:
+        spec = importlib.util.spec_from_file_location("dzg_barkod_auth_admin", auth_path)
+        auth_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(auth_mod)
+        auth_mod.update_panel_password_in_db(yeni_sifre, get_db_connection)
+        flash("Barkod paneli giriş şifresi veritabanında güncellendi.", "success")
+    except Exception as e:
+        flash(f"Barkod paneli şifresi güncellenemedi: {e}", "danger")
+    return _admin_redirect("araclar")
 
 
 @duzgunler_bp.route("/admin/export/<tur>.csv")
@@ -2228,42 +2249,41 @@ def admin_araclar_db_yenile():
     return _admin_redirect("araclar")
 
 
-def _dzg_register_barkod_routes(bp):
-    import importlib.util
+def _load_barkod_modules():
+    barkod_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "barkod")
+    panel_path = os.path.join(barkod_dir, "panel_bp.py")
+    queue_path = os.path.join(barkod_dir, "barkod_queue_ext.py")
+    if not os.path.exists(panel_path):
+        return None, None
 
-    barkod_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "barkod", "app.py")
-    if not os.path.exists(barkod_path):
+    spec_p = importlib.util.spec_from_file_location("dzg_barkod_panel_bp", panel_path)
+    panel_mod = importlib.util.module_from_spec(spec_p)
+    spec_p.loader.exec_module(panel_mod)
+
+    queue_mod = None
+    if os.path.exists(queue_path):
+        spec_q = importlib.util.spec_from_file_location("dzg_barkod_queue_ext", queue_path)
+        queue_mod = importlib.util.module_from_spec(spec_q)
+        spec_q.loader.exec_module(queue_mod)
+
+    return panel_mod, queue_mod
+
+
+def _attach_barkod_to_app(flask_app):
+    panel_mod, queue_mod = _load_barkod_modules()
+    if not panel_mod:
         return
-    spec = importlib.util.spec_from_file_location("dzg_barkod_runtime", barkod_path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
 
-    if hasattr(mod, "register_barkod_to_blueprint"):
-        mod.register_barkod_to_blueprint(bp)
-        return
+    bp = panel_mod.barkod_panel_bp
+    if queue_mod and hasattr(queue_mod, "register_barkod_queue_routes"):
+        if "duzgunler_barkod_panel.api_logo_queue" not in flask_app.view_functions:
+            queue_mod.register_barkod_queue_routes(bp, panel_mod.get_pg_conn, panel_mod._ensure_schema)
 
-    page_fn = getattr(mod, "barkod_page", None) or getattr(mod, "index", None)
-    if callable(page_fn):
-        bp.add_url_rule("/barkod", endpoint="barkod_page", view_func=page_fn, methods=["GET"])
-        bp.add_url_rule("/barkod/", endpoint="barkod_page_slash", view_func=page_fn, methods=["GET"])
-
-    api_map = {
-        "/barkod/api/list": ("barkod_api_list", "api_list", ["GET"]),
-        "/barkod/api/action": ("barkod_api_action", "api_action", ["POST"]),
-        "/barkod/api/customers": ("barkod_api_customers", "api_customers", ["GET", "POST"]),
-        "/barkod/api/orders": ("barkod_api_orders", "api_orders", ["GET"]),
-        "/barkod/api/orders/status": ("barkod_api_order_status", "api_order_status", ["POST"]),
-        "/barkod/api/finance": ("barkod_api_finance", "api_finance", ["GET", "POST"]),
-        "/barkod/api/sync": ("barkod_api_sync", "api_sync", ["POST"]),
-        "/barkod/api/sync-to-supabase": ("barkod_api_sync_to_supabase", "api_sync_to_supabase", ["POST"]),
-    }
-    for rule_path, (ep_name, fn_name, methods) in api_map.items():
-        fn = getattr(mod, fn_name, None)
-        if callable(fn):
-            bp.add_url_rule(rule_path, endpoint=ep_name, view_func=fn, methods=methods)
-
-
-_dzg_register_barkod_routes(duzgunler_bp)
+    if hasattr(panel_mod, "init_barkod_panel"):
+        if "duzgunler_barkod_login" not in flask_app.view_functions:
+            panel_mod.init_barkod_panel(flask_app)
+    elif bp.name not in flask_app.blueprints:
+        flask_app.register_blueprint(bp)
 
 
 def create_standalone_app():
@@ -2284,6 +2304,7 @@ def create_standalone_app():
         SESSION_COOKIE_SECURE=bool(os.environ.get("RENDER")) or os.environ.get("SESSION_COOKIE_SECURE") == "1",
     )
     flask_app.register_blueprint(duzgunler_bp)
+    _attach_barkod_to_app(flask_app)
 
     @flask_app.route("/")
     def _root_to_duzgunler():
