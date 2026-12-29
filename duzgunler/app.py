@@ -2281,15 +2281,17 @@ def _attach_barkod_to_app(flask_app):
         return
 
     bp = panel_mod.barkod_panel_bp
+    already_registered = bp.name in flask_app.blueprints
+
     if queue_mod and hasattr(queue_mod, "register_barkod_queue_routes"):
-        if "duzgunler_barkod_panel.api_logo_queue" not in flask_app.view_functions:
+        if not already_registered and "duzgunler_barkod_panel.api_logo_queue" not in flask_app.view_functions:
             queue_mod.register_barkod_queue_routes(bp, panel_mod.get_pg_conn, panel_mod._ensure_schema)
 
     if hasattr(panel_mod, "init_barkod_panel"):
         if "duzgunler_barkod_login" not in flask_app.view_functions:
             panel_mod.init_barkod_panel(flask_app)
             print(f"[DZG-BARKOD] init_barkod_panel baglandi (prefix={bp.url_prefix})")
-    elif bp.name not in flask_app.blueprints:
+    elif not already_registered:
         flask_app.register_blueprint(bp)
         print(f"[DZG-BARKOD] blueprint kaydedildi (name={bp.name}, prefix={bp.url_prefix})")
 
