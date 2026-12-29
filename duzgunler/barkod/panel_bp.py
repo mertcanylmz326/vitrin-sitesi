@@ -18,7 +18,6 @@ from flask import (
     render_template_string,
     request,
     session,
-    url_for,
 )
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -278,7 +277,7 @@ def barkod_login():
       .err{background:#fee2e2;color:#991b1b;padding:10px;border-radius:8px;margin-bottom:14px;font-size:13px}
     </style></head><body>
     <form class="card" method="post">
-      <h2>DÜZGÜNLER Barkod Paneli</h2>
+      <h2>Düzgünler STOK Paneli</h2>
       <p>Devam etmek için panel şifresini girin.</p>
       {% if error %}<div class="err">{{ error }}</div>{% endif %}
       <input type="password" name="password" placeholder="Panel şifresi" autofocus required>
@@ -363,7 +362,7 @@ def api_lookup():
 def api_stok_hareket():
     _ensure_schema()
     data = request.get_json(silent=True) or {}
-    yon = (data.get("yon") or "").strip().upper()  # GIRIS / CIKIS
+    yon = (data.get("yon") or "").strip().upper()
     kod = (data.get("kod") or "").strip()
     aciklama = (data.get("aciklama") or "").strip()
     try:
@@ -727,6 +726,7 @@ def api_sayim_tamamla(sid):
             FROM b2b_sayim_kalemleri k
             JOIN b2b_urunler u ON u.id = k.urun_id
             WHERE k.oturum_id = %s
+            ORDER BY k.urun_id ASC
             """,
             (sid,),
         )
@@ -956,8 +956,9 @@ def panel_home():
         tab = request.args.get("tab", "overview")
         sayim_id = request.args.get("sayim_id", type=int)
         print_mode = request.args.get("print_mode") == "1"
+        ids_param = (request.args.get("ids") or "").strip()
+        selected_ids = [int(x) for x in ids_param.split(",") if x.strip().isdigit()]
 
-        # Genel Bakış metrikleri (bugün)
         cur.execute("SELECT COUNT(*) AS c FROM b2b_barkod_okutmalar WHERE DATE(tarih) = CURRENT_DATE")
         bugun_okutma = int(cur.fetchone()["c"] or 0)
         cur.execute("SELECT COALESCE(SUM(ABS(miktar)),0) AS s FROM b2b_stok_hareketleri WHERE hareket_tipi IN ('STOK_GIRIS','MAL_KABUL') AND DATE(olusturma_tarihi) = CURRENT_DATE")
@@ -967,7 +968,6 @@ def panel_home():
         cur.execute("SELECT COALESCE(SUM(toplam_miktar),0) AS s FROM b2b_satis_fisleri WHERE DATE(olusturma_tarihi) = CURRENT_DATE")
         bugun_satis_adedi = int(cur.fetchone()["s"] or 0)
 
-        # Ürünler
         q = (request.args.get("q") or "").strip()
         kat = (request.args.get("kategori") or "").strip()
         durum_f = (request.args.get("durum") or "").strip()
@@ -980,19 +980,23 @@ def panel_home():
             WHERE 1=1
         """
         params_u = []
-        if q:
-            sql_u += " AND (u.urun_adi ILIKE %s OR u.stok_kodu ILIKE %s OR COALESCE(b.barkod,'') ILIKE %s)"
-            like = f"%{q}%"
-            params_u.extend([like, like, like])
-        if kat:
-            sql_u += " AND u.kategori = %s"
-            params_u.append(kat)
-        if durum_f == "aktif":
-            sql_u += " AND COALESCE(u.aktif, TRUE) = TRUE"
-        elif durum_f == "pasif":
-            sql_u += " AND COALESCE(u.aktif, TRUE) = FALSE"
-        if kritik_f:
-            sql_u += " AND COALESCE(u.stok_adedi,0) <= COALESCE(u.min_stok,10)"
+        if print_mode and selected_ids:
+            sql_u += " AND u.id = ANY(%s)"
+            params_u.append(selected_ids)
+        else:
+            if q:
+                sql_u += " AND (u.urun_adi ILIKE %s OR u.stok_kodu ILIKE %s OR COALESCE(b.barkod,'') ILIKE %s)"
+                like = f"%{q}%"
+                params_u.extend([like, like, like])
+            if kat:
+                sql_u += " AND u.kategori = %s"
+                params_u.append(kat)
+            if durum_f == "aktif":
+                sql_u += " AND COALESCE(u.aktif, TRUE) = TRUE"
+            elif durum_f == "pasif":
+                sql_u += " AND COALESCE(u.aktif, TRUE) = FALSE"
+            if kritik_f:
+                sql_u += " AND COALESCE(u.stok_adedi,0) <= COALESCE(u.min_stok,10)"
         sql_u += " ORDER BY u.id ASC"
         cur.execute(sql_u, params_u)
         urunler = [dict(r) for r in cur.fetchall()]
@@ -1000,7 +1004,6 @@ def panel_home():
         cur.execute("SELECT DISTINCT kategori FROM b2b_urunler ORDER BY kategori")
         kategoriler = [r["kategori"] for r in cur.fetchall() if r["kategori"]]
 
-        # Hareketler (Logo sync hariç)
         cur.execute(
             """
             SELECT h.*, u.stok_kodu, u.urun_adi
@@ -1048,9 +1051,9 @@ def panel_home():
         cur.close()
         conn.close()
 
-    template = """
+    template = r"""
     <!doctype html><html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>DÜZGÜNLER — Barkod & Stok Yönetimi</title>
+    <title>Düzgünler STOK — Barkod & Stok Yönetimi</title>
     <style>
       :root{--bg:#f8fafc;--side:#0f172a;--pri:#1d4ed8;--border:#e2e8f0;--text:#0f172a;--muted:#64748b}
       *{box-sizing:border-box} body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);display:flex;min-height:100vh}
@@ -1059,30 +1062,31 @@ def panel_home():
       .nav-btn{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:8px;color:#cbd5e1;text-decoration:none;font-size:14px}
       .nav-btn:hover{background:#1e293b;color:#fff}
       .nav-btn.active{background:var(--pri);color:#fff;font-weight:600}
-      main{flex:1;padding:24px;overflow:auto}
+      main{flex:1;padding:24px;overflow:auto;min-width:0}
       .top-bar{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px;flex-wrap:wrap;gap:12px}
-      .cards{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-bottom:20px}
-      .card{background:#fff;border:1px solid var(--border);border-radius:12px;padding:18px}
+      .cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:20px}
+      .card{background:#fff;border:1px solid var(--border);border-radius:12px;padding:18px;min-width:0}
       .kpi-label{font-size:13px;color:var(--muted)} .kpi-val{font-size:28px;font-weight:800;margin-top:6px}
-      .btn{display:inline-flex;align-items:center;gap:6px;padding:9px 14px;border-radius:8px;border:1px solid var(--border);background:#fff;color:var(--text);font-size:13px;font-weight:600;cursor:pointer;text-decoration:none}
+      .btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:9px 14px;border-radius:8px;border:1px solid var(--border);background:#fff;color:var(--text);font-size:13px;font-weight:600;cursor:pointer;text-decoration:none;white-space:nowrap}
       .btn-pri{background:var(--pri);color:#fff;border-color:var(--pri)}
       .btn-danger{background:#dc2626;color:#fff;border-color:#dc2626}
       table{width:100%;border-collapse:collapse;font-size:13px}
       th,td{padding:10px 12px;border-bottom:1px solid var(--border);text-align:left}
       th{color:var(--muted);font-size:12px;text-transform:uppercase;background:#f8fafc}
       .row-crit{background:#fef2f2}
-      .pill{display:inline-block;padding:3px 9px;border-radius:999px;font-size:12px;font-weight:600;background:#e2e8f0}
+      .pill{display:inline-block;padding:3px 9px;border-radius:999px;font-size:12px;font-weight:600;background:#e2e8f0;white-space:nowrap}
       .pill-ok{background:#dcfce7;color:#166534} .pill-warn{background:#fef9c3;color:#854d0e} .pill-err{background:#fee2e2;color:#991b1b}
       .sel-bar{background:#eff6ff;border:1px solid #bfdbfe;padding:12px 16px;border-radius:10px;display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;flex-wrap:wrap;gap:10px}
       .filters{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px;align-items:center}
-      input,select,textarea{padding:9px 11px;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;background:#fff}
-      .grid-2{display:grid;grid-template-columns:2fr 1fr;gap:16px}
+      input,select,textarea{padding:9px 11px;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;background:#fff;min-width:0}
+      .grid-2{display:grid;grid-template-columns:minmax(0,2fr) minmax(300px,1fr);gap:16px;align-items:start}
       .modal-backdrop{position:fixed;inset:0;background:rgba(15,23,42,.55);display:none;align-items:center;justify-content:center;z-index:999}
       .modal-backdrop.open{display:flex}
       .modal{background:#fff;border-radius:14px;padding:24px;width:100%;max-width:680px;max-height:90vh;overflow:auto}
       .col-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:10px 0 18px}
       .label-preview{border:1px solid #cbd5e1;border-radius:10px;padding:14px;text-align:center;background:#fff;width:240px;margin:0 auto}
       .bars{height:48px;background:repeating-linear-gradient(90deg,#0f172a 0 2px,#fff 2px 4px,#0f172a 4px 7px,#fff 7px 8px);margin:8px 0}
+      @media (max-width:980px){.grid-2,.cards{grid-template-columns:1fr}}
       @media print{aside,.no-print{display:none!important} main{padding:0}}
     </style></head><body>
     <aside class="no-print">
@@ -1165,20 +1169,20 @@ def panel_home():
           </div>
         {% else %}
           <div class="top-bar">
-            <div style="display:flex;gap:8px">
-              <button class="btn" onclick="printSelected()">Yazdır</button>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button class="btn" type="button" onclick="printSelected()">Yazdır</button>
               <a class="btn" href="{{ prefix }}?tab=generate">Toplu Etiket</a>
-              <button class="btn" onclick="openExportModal()">Dışa Aktar</button>
-              <button class="btn btn-pri" onclick="document.getElementById('addProdModal').classList.add('open')">+ Yeni Ürün Ekle</button>
+              <button class="btn" type="button" onclick="openExportModal()">Dışa Aktar</button>
+              <button class="btn btn-pri" type="button" onclick="document.getElementById('addProdModal').classList.add('open')">+ Yeni Ürün Ekle</button>
             </div>
           </div>
           <div class="sel-bar">
             <div><strong id="selCount">0</strong> ürün seçildi</div>
             <div style="display:flex;gap:8px;flex-wrap:wrap">
-              <button class="btn btn-pri" onclick="openExportModal('selected')">Seçilenleri Dışa Aktar</button>
-              <button class="btn" onclick="printSelected()">Seçili Listeyi Yazdır</button>
+              <button class="btn btn-pri" type="button" onclick="openExportModal('selected')">Seçilenleri Dışa Aktar</button>
+              <button class="btn" type="button" onclick="printSelected()">Seçili Listeyi Yazdır</button>
               <a class="btn" href="{{ prefix }}?tab=generate">Seçili Etiketleri Yazdır</a>
-              <button class="btn" onclick="clearSelection()">Seçimi Temizle</button>
+              <button class="btn" type="button" onclick="clearSelection()">Seçimi Temizle</button>
             </div>
           </div>
           <form class="card filters" method="get">
@@ -1221,7 +1225,7 @@ def panel_home():
         <div class="grid-2">
           <div>
             <div class="card" style="margin-bottom:16px">
-              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px">
                 <strong>Barkod Okutun</strong>
                 <div style="display:flex;gap:8px;align-items:center;font-size:12px">
                   <button class="btn" type="button" id="btnSound">Ses Açık</button>
@@ -1241,7 +1245,7 @@ def panel_home():
               <div style="font-size:13px;color:var(--muted);margin-bottom:14px">
                 Ürün Kodu: <strong id="lkCode"></strong> &nbsp;|&nbsp; Barkod: <strong id="lkBarcode"></strong>
               </div>
-              <div class="cards" style="grid-template-columns:repeat(3,1fr);margin-bottom:12px">
+              <div class="cards" style="grid-template-columns:repeat(3,minmax(0,1fr));margin-bottom:12px">
                 <div class="card"><div class="kpi-label">Mevcut Stok</div><div id="lkStock" style="font-size:20px;font-weight:700"></div></div>
                 <div class="card"><div class="kpi-label">Alış Fiyatı</div><div id="lkBuy" style="font-size:20px;font-weight:700"></div></div>
                 <div class="card"><div class="kpi-label">Satış Fiyatı</div><div id="lkSell" style="font-size:20px;font-weight:700"></div></div>
@@ -1361,7 +1365,7 @@ def panel_home():
               <button class="btn" type="button" id="payCard" onclick="setPay('Kredi Kartı')" style="flex:1">Kredi Kartı</button>
             </div>
             <input type="text" id="saleNote" placeholder="Kasa açıklaması..." style="width:100%;margin-bottom:10px">
-            <button class="btn btn-pri" type="button" onclick="completeSale()" style="width:100%;justify-content:center">Satışı Tamamla</button>
+            <button class="btn btn-pri" type="button" onclick="completeSale()" style="width:100%">Satışı Tamamla</button>
           </div>
         </div>
         <div class="card">
@@ -1480,7 +1484,7 @@ def panel_home():
       {% elif tab == 'logo-queue' %}
         <div class="card">
           <div class="top-bar">
-            <div style="display:flex;gap:8px;align-items:center">
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
               <h3 style="margin:0">Logo Kuyruğu</h3>
               <a class="btn {{ 'btn-pri' if not queue_durum else '' }}" href="{{ prefix }}?tab=logo-queue">Tümü</a>
               <a class="btn {{ 'btn-pri' if queue_durum=='bekliyor' else '' }}" href="{{ prefix }}?tab=logo-queue&queue_durum=bekliyor">Bekliyor</a>
@@ -1553,12 +1557,11 @@ def panel_home():
         </div>
       {% endif %}
 
-      <!-- Dışa Aktarma Modalı -->
       <div class="modal-backdrop" id="exportModal">
         <div class="modal">
-          <div class="top-bar"><h3 style="margin:0">Ürün Dışa Aktarma Merkezi</h3><button class="btn" onclick="closeExportModal()">X</button></div>
+          <div class="top-bar"><h3 style="margin:0">Ürün Dışa Aktarma Merkezi</h3><button class="btn" type="button" onclick="closeExportModal()">X</button></div>
           <div style="font-size:12px;color:var(--muted);margin-bottom:6px">1. DOSYA FORMATI</div>
-          <div style="display:flex;gap:8px;margin-bottom:14px">
+          <div style="display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap">
             <button class="btn btn-pri" type="button" data-fmt="xlsx" onclick="pickFmt(this)">Excel (.xlsx / CSV)</button>
             <button class="btn" type="button" data-fmt="xml" onclick="pickFmt(this)">XML (.xml)</button>
             <button class="btn" type="button" data-fmt="pdf" onclick="pickFmt(this)">PDF (.pdf)</button>
@@ -1591,7 +1594,6 @@ def panel_home():
         </div>
       </div>
 
-      <!-- Yeni Ürün Modalı -->
       <div class="modal-backdrop" id="addProdModal">
         <form class="modal" method="post">
           <input type="hidden" name="action" value="add_product">
@@ -1611,7 +1613,6 @@ def panel_home():
         </form>
       </div>
 
-      <!-- Arka Kamera Barkod Okuyucu Modalı -->
       <div class="modal-backdrop" id="camModal">
         <div class="modal" style="max-width:460px">
           <div class="top-bar"><h3 style="margin:0">Arka Kamera Barkod Okuyucu</h3><button class="btn" type="button" onclick="closeCam()">Kapat</button></div>
@@ -1622,50 +1623,61 @@ def panel_home():
     </main>
 
     <script>
-      const PREFIX = "{{ prefix }}";
+    (function(){
+      const PREFIX = {{ prefix | tojson }};
       let expFormat = "xlsx";
       let cart = [];
       let payType = "Nakit";
       let camStream = null, camTimer = null, camTargetId = null;
 
-      function getSelectedIds(){ return [...document.querySelectorAll('.row-chk:checked')].map(c=>Number(c.value)); }
-      function updateSelCount(){ document.getElementById('selCount').textContent = getSelectedIds().length; }
-      function toggleAll(el){ document.querySelectorAll('.row-chk').forEach(c=>c.checked=el.checked); updateSelCount(); }
-      function clearSelection(){ document.querySelectorAll('.row-chk,#chkAll').forEach(c=>c.checked=false); updateSelCount(); }
-      function printSelected(){
-        const ids = getSelectedIds();
+      function fmtTry(v){ return Number(v || 0).toFixed(2).replace('.', ','); }
+
+      window.getSelectedIds = function(){ return [...document.querySelectorAll('.row-chk:checked')].map(c=>Number(c.value)); };
+      window.updateSelCount = function(){ const el=document.getElementById('selCount'); if(el) el.textContent = window.getSelectedIds().length; };
+      window.toggleAll = function(el){ document.querySelectorAll('.row-chk').forEach(c=>c.checked=el.checked); window.updateSelCount(); };
+      window.clearSelection = function(){ document.querySelectorAll('.row-chk,#chkAll').forEach(c=>c.checked=false); window.updateSelCount(); };
+
+      window.printSelected = function(){
+        const ids = window.getSelectedIds();
         const url = new URL(window.location.origin + PREFIX);
         url.searchParams.set('tab','products');
         url.searchParams.set('print_mode','1');
         if(ids.length) url.searchParams.set('ids', ids.join(','));
         window.location.href = url.toString();
-      }
-      function openExportModal(scope){
-        const n = getSelectedIds().length;
-        document.getElementById('expSelCount').textContent = n;
+      };
+
+      window.openExportModal = function(scope){
+        const n = window.getSelectedIds().length;
+        const el = document.getElementById('expSelCount');
+        if(el) el.textContent = n;
         if(scope){ const r = document.querySelector(`input[name="expScope"][value="${scope}"]`); if(r) r.checked = true; }
         document.getElementById('exportModal').classList.add('open');
-      }
-      function closeExportModal(){ document.getElementById('exportModal').classList.remove('open'); }
-      function pickFmt(btn){ expFormat = btn.dataset.fmt; document.querySelectorAll('#exportModal [data-fmt]').forEach(b=>b.classList.remove('btn-pri')); btn.classList.add('btn-pri'); }
-      async function runExport(){
-        if(expFormat === 'pdf'){ closeExportModal(); window.print(); return; }
+      };
+      window.closeExportModal = function(){ document.getElementById('exportModal').classList.remove('open'); };
+      window.pickFmt = function(btn){
+        expFormat = btn.dataset.fmt;
+        document.querySelectorAll('#exportModal [data-fmt]').forEach(b=>b.classList.remove('btn-pri'));
+        btn.classList.add('btn-pri');
+      };
+      window.runExport = async function(){
+        if(expFormat === 'pdf'){ window.closeExportModal(); window.print(); return; }
         const scope = document.querySelector('input[name="expScope"]:checked')?.value || 'selected';
         const columns = [...document.querySelectorAll('.exp-col:checked')].map(c=>c.value);
         const res = await fetch(`${PREFIX}/api/export`, {
           method:'POST', headers:{'Content-Type':'application/json'},
-          body: JSON.stringify({format: expFormat, scope, ids: getSelectedIds(), columns})
+          body: JSON.stringify({format: expFormat, scope, ids: window.getSelectedIds(), columns})
         });
         const blob = await res.blob();
         const a = document.createElement('a');
         a.href = URL.createObjectURL(blob);
         a.download = expFormat === 'xml' ? 'urunler.xml' : 'urunler.csv';
         a.click();
-        closeExportModal();
-      }
+        window.closeExportModal();
+      };
 
-      async function doLookup(){
-        const kod = document.getElementById('scanInput').value.trim();
+      window.doLookup = async function(){
+        const inp = document.getElementById('scanInput');
+        const kod = (inp && inp.value || '').trim();
         if(!kod) return;
         const r = await fetch(`${PREFIX}/api/lookup?kod=${encodeURIComponent(kod)}&record=1`);
         const d = await r.json();
@@ -1679,18 +1691,18 @@ def panel_home():
         document.getElementById('lkSell').textContent = `${Number(d.urun.liste_fiyati).toFixed(2)} ₺`;
         if(d.son_hareket) document.getElementById('lkMove').textContent = `Son Stok Hareketi: ${d.son_hareket.hareket_tipi} — ${d.son_hareket.miktar} (${d.son_hareket.kullanici})`;
         setTimeout(()=>location.reload(), 600);
-      }
+      };
 
-      function syncGenProd(){
+      window.syncGenProd = function(){
         const sel = document.getElementById('genProd');
-        if(sel && sel.value){ document.getElementById('genCode').value = sel.value; renderLabels(); }
-      }
-      function autoGenBarcode(){
+        if(sel && sel.value){ document.getElementById('genCode').value = sel.value; window.renderLabels(); }
+      };
+      window.autoGenBarcode = function(){
         document.getElementById('genCode').value = 'SP-' + Math.random().toString(16).slice(2,8).toUpperCase();
-        renderLabels();
-      }
-      function setLabelCount(n){ document.getElementById('genCount').value = n; renderLabels(); }
-      function renderLabels(){
+        window.renderLabels();
+      };
+      window.setLabelCount = function(n){ document.getElementById('genCount').value = n; window.renderLabels(); };
+      window.renderLabels = function(){
         const grid = document.getElementById('labelGrid');
         const live = document.getElementById('liveLabel');
         if(!grid || !live) return;
@@ -1710,10 +1722,9 @@ def panel_home():
         </div>`;
         live.innerHTML = cardHtml;
         grid.innerHTML = cardHtml.repeat(count);
-      }
-      renderLabels();
+      };
 
-      async function submitMove(yon){
+      window.submitMove = async function(yon){
         const kod = document.getElementById('mvCode').value.trim();
         const miktar = Number(document.getElementById('mvQty').value || 1);
         const aciklama = document.getElementById('mvNote').value.trim();
@@ -1721,79 +1732,85 @@ def panel_home():
         const d = await r.json();
         document.getElementById('mvMsg').textContent = d.ok ? `Tamamlandı (${d.islem_no}): ${d.urun_adi} — ${d.onceki_stok} → ${d.sonraki_stok}` : d.mesaj;
         if(d.ok) setTimeout(()=>location.reload(), 600);
-      }
+      };
 
-      function setPay(t){ payType = t; document.getElementById('payCash').classList.toggle('btn-pri', t==='Nakit'); document.getElementById('payCard').classList.toggle('btn-pri', t!=='Nakit'); }
-      function renderCart(){
+      window.setPay = function(t){
+        payType = t;
+        document.getElementById('payCash').classList.toggle('btn-pri', t==='Nakit');
+        document.getElementById('payCard').classList.toggle('btn-pri', t!=='Nakit');
+      };
+      window.removeCartItem = function(i){ cart.splice(i,1); window.renderCart(); };
+      window.renderCart = function(){
         const body = document.getElementById('cartBody'); if(!body) return;
         let qty = 0, total = 0;
         body.innerHTML = cart.map((item,i)=>{
           const line = item.birim_fiyat * item.miktar; qty += item.miktar; total += line;
-          return `<tr><td>${item.urun_adi}</td><td>${item.birim_fiyat.toFixed(2)} ₺</td><td>${item.miktar}</td><td>${line.toFixed(2)} ₺</td><td><button class="btn" onclick="cart.splice(${i},1);renderCart()">X</button></td></tr>`;
+          return `<tr><td>${item.urun_adi}</td><td>${fmtTry(item.birim_fiyat)} ₺</td><td>${item.miktar}</td><td>${fmtTry(line)} ₺</td><td><button class="btn" type="button" onclick="removeCartItem(${i})">X</button></td></tr>`;
         }).join('') || '<tr><td colspan="5" style="text-align:center;color:#64748b">Sepet boş.</td></tr>';
         document.getElementById('cartCount').textContent = cart.length;
         document.getElementById('cartQty').textContent = qty;
-        document.getElementById('cartTotal').textContent = total.toFixed(2).replace('.',',');
-      }
-      async function addSaleItem(){
-        const kod = document.getElementById('saleInput').value.trim(); if(!kod) return;
+        document.getElementById('cartTotal').textContent = fmtTry(total);
+      };
+      window.addSaleItem = async function(){
+        const inp = document.getElementById('saleInput');
+        const kod = (inp && inp.value || '').trim(); if(!kod) return;
         const r = await fetch(`${PREFIX}/api/lookup?kod=${encodeURIComponent(kod)}`);
         const d = await r.json(); if(!d.found){ alert('Ürün bulunamadı'); return; }
         const ex = cart.find(x=>x.barkod===d.urun.barkod);
         if(ex) ex.miktar += 1;
         else cart.push({barkod:d.urun.barkod, urun_adi:d.urun.urun_adi, birim_fiyat:Number(d.urun.liste_fiyati||0), miktar:1});
-        document.getElementById('saleInput').value = '';
-        renderCart();
-      }
-      async function completeSale(){
+        inp.value = '';
+        window.renderCart();
+      };
+      window.completeSale = async function(){
         if(!cart.length) return alert('Sepet boş.');
         const r = await fetch(`${PREFIX}/api/satis-tamamla`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({odeme_turu:payType, notlar:document.getElementById('saleNote').value, kalemler:cart})});
         const d = await r.json();
         if(!d.ok) return alert(d.mesaj);
         window.location.href = `${PREFIX}/sales/${d.fis_id}/receipt`;
-      }
-      renderCart();
+      };
 
-      async function startCount(){
+      window.startCount = async function(){
         const r = await fetch(`${PREFIX}/api/sayim/baslat`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({aciklama:document.getElementById('cntDesc').value})});
         const d = await r.json();
         if(d.ok) window.location.href = `${PREFIX}?tab=counts&sayim_id=${d.id}`;
-      }
-      async function addCountItem(sid){
+      };
+      window.addCountItem = async function(sid){
         const kod = document.getElementById('cntInput').value.trim(); if(!kod) return;
         const r = await fetch(`${PREFIX}/api/sayim/${sid}/okut`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({kod,adet:1})});
         const d = await r.json(); if(!d.ok) return alert(d.mesaj);
         location.reload();
-      }
-      async function updateCountQty(sid,kid,val){ await fetch(`${PREFIX}/api/sayim/${sid}/kalem/${kid}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sayilan_stok:Number(val)})}); location.reload(); }
-      async function deleteCountItem(sid,kid){ await fetch(`${PREFIX}/api/sayim/${sid}/kalem/${kid}`,{method:'DELETE'}); location.reload(); }
-      async function finishCount(sid){
+      };
+      window.updateCountQty = async function(sid,kid,val){ await fetch(`${PREFIX}/api/sayim/${sid}/kalem/${kid}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sayilan_stok:Number(val)})}); location.reload(); };
+      window.deleteCountItem = async function(sid,kid){ await fetch(`${PREFIX}/api/sayim/${sid}/kalem/${kid}`,{method:'DELETE'}); location.reload(); };
+      window.finishCount = async function(sid){
         const r = await fetch(`${PREFIX}/api/sayim/${sid}/tamamla`, {method:'POST'});
         const d = await r.json(); if(!d.ok) return alert(d.mesaj);
         alert(`Sayım tamamlandı. Fark sayısı: ${d.fark_sayisi}`);
         window.location.href = `${PREFIX}?tab=counts`;
-      }
+      };
 
-      function toggleQueueAll(el){ document.querySelectorAll('.q-chk').forEach(c=>c.checked=el.checked); }
-      async function transferQueue(all, explicitIds){
+      window.toggleQueueAll = function(el){ document.querySelectorAll('.q-chk').forEach(c=>c.checked=el.checked); };
+      window.transferQueue = async function(all, explicitIds){
         const ids = explicitIds || [...document.querySelectorAll('.q-chk:checked')].map(c=>Number(c.value));
         const r = await fetch(`${PREFIX}/api/logo-queue/transfer`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({all, ids})});
         const d = await r.json(); if(!d.ok) return alert(d.mesaj);
         location.reload();
-      }
-      async function retryQueue(ids){
+      };
+      window.retryQueue = async function(ids){
         const r = await fetch(`${PREFIX}/api/logo-queue/retry`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ids})});
         const d = await r.json(); if(!d.ok) return alert(d.mesaj);
         location.reload();
-      }
+      };
 
-      function exportHistoryCsv(){
+      window.exportHistoryCsv = function(){
         const rows = [...document.querySelectorAll('table tr')].map(tr=>[...tr.children].map(td=>`"${td.innerText.replace(/"/g,'""')}"`).join(';'));
-        const blob = new Blob(['\ufeff'+rows.join('\n')], {type:'text/csv;charset=utf-8;'});
+        const csvText = '\ufeff' + rows.join(String.fromCharCode(10));
+        const blob = new Blob([csvText], {type:'text/csv;charset=utf-8;'});
         const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'islem_gecmisi.csv'; a.click();
-      }
+      };
 
-      async function openCam(targetId){
+      window.openCam = async function(targetId){
         camTargetId = targetId;
         document.getElementById('camModal').classList.add('open');
         const video = document.getElementById('camVideo');
@@ -1809,7 +1826,7 @@ def panel_home():
                 const codes = await detector.detect(video);
                 if(codes.length){
                   document.getElementById(camTargetId).value = codes[0].rawValue;
-                  closeCam();
+                  window.closeCam();
                 }
               }catch(_){}
             }, 350);
@@ -1817,13 +1834,25 @@ def panel_home():
         }catch(e){
           document.getElementById('camStatus').textContent = 'Kamera açılamadı: ' + e.message;
         }
-      }
-      function closeCam(){
+      };
+      window.closeCam = function(){
         if(camTimer) clearInterval(camTimer);
         if(camStream) camStream.getTracks().forEach(t=>t.stop());
         camStream = null; camTimer = null;
         document.getElementById('camModal').classList.remove('open');
-      }
+      };
+
+      document.addEventListener('DOMContentLoaded', function(){
+        window.renderCart();
+        window.renderLabels();
+        const saleInp = document.getElementById('saleInput');
+        if(saleInp){
+          saleInp.addEventListener('keydown', function(e){
+            if(e.key === 'Enter'){ e.preventDefault(); window.addSaleItem(); }
+          });
+        }
+      });
+    })();
     </script></body></html>
     """
     return render_template_string(
