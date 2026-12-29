@@ -1,94 +1,168 @@
-from flask import jsonify, request
-import psycopg2.extras
+import json
+from datetime import datetime
+from flask import Blueprint, jsonify, request
 
-from .barkod_auth import barkod_auth_required
+
+def _serialize_row(row: dict) -> dict:
+    out = {}
+    for k, v in row.items():
+        if isinstance(v, datetime):
+            out[k] = v.strftime("%d.%m.%Y %H:%M:%S")
+        else:
+            out[k] = v
+    if isinstance(out.get("payload_json"), str):
+        try:
+            out["payload"] = json.loads(out["payload_json"])
+        except Exception:
+            out["payload"] = out["payload_json"]
+    return out
 
 
-def register_barkod_queue_routes(bp, get_pg_conn, ensure_schema_fn):
+def fetch_logo_queue(get_conn, ensure_schema=None, durum=None, limit=200):
+    if ensure_schema:
+        try:
+            ensure_schema()
+        except Exception:
+            pass
+    conn = get_conn()
+    cur = conn.cursor()
+    try:
+        durum_clean = (durum or "").strip().lower()
+        if durum_clean in {"bekliyor", "aktarildi", "hatali"}:
+            cur.execute(
+                """
+                SELECT * FROM b2b_logo_kuyrugu
+                WHERE LOWER(durum) = %s
+                ORDER BY id DESC
+                LIMIT %s
+                """,
+                (durum_clean, int(limit)),
+            )
+        else:
+            cur.execute(
+                """
+                SELECT * FROM b2b_logo_kuyrugu
+                ORDER BY id DESC
+                LIMIT %s
+                """,
+                (int(limit),),
+            )
+        return [_serialize_row(dict(r)) for r in cur.fetchall()]
+    finally:
+        cur.close()
+        conn.close()
+
+
+def transfer_logo_queue_ids(get_conn, ensure_schema, ids, is_retry=False):
+    if ensure_schema:
+        try:
+            ensure_schema()
+        except Exception:
+            pass
+    clean_ids = []
+    for x in (ids or []):
+        try:
+            iv = int(x)
+            if iv > 0:
+                clean_ids.append(iv)
+        except (TypeError, ValueError):
+            continue
+
+    conn = get_conn()
+    cur = conn.cursor()
+    try:
+        if clean_ids:
+            if is_retry:
+                cur.execute(
+                    """
+                    UPDATE b2b_logo_kuyrugu
+                    SET durum = 'bekliyor',
+                        hata_mesaji = NULL,
+                        deneme_sayisi = COALESCE(deneme_sayisi, 0) + 1
+                    WHERE id = ANY(%s)
+                    RETURNING id, durum
+                    """,
+                    (clean_ids,),
+                )
+            else:
+                cur.execute(
+                    """
+                    UPDATE b2b_logo_kuyrugu
+                    SET durum = 'aktarildi',
+                        hata_mesaji = NULL,
+                        deneme_sayisi = COALESCE(deneme_sayisi, 0) + 1,
+                        aktarim_tarihi = CURRENT_TIMESTAMP
+                    WHERE id = ANY(%s)
+                    RETURNING id, durum
+                    """,
+                    (clean_ids,),
+                )
+        else:
+            cur.execute(
+                """
+                UPDATE b2b_logo_kuyrugu
+                SET durum = 'aktarildi',
+                    hata_mesaji = NULL,
+                    deneme_sayisi = COALESCE(deneme_sayisi, 0) + 1,
+                    aktarim_tarihi = CURRENT_TIMESTAMP
+                WHERE LOWER(durum) = 'bekliyor'
+                RETURNING id, durum
+                """
+            )
+        updated = cur.fetchall()
+        conn.commit()
+        return [dict(r) for r in updated]
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cur.close()
+        conn.close()
+
+
+def create_logo_queue_blueprint(get_conn, ensure_schema=None, url_prefix="/duzgunler/barkod/queue-api"):
+    q_bp = Blueprint("duzgunler_barkod_queue_api", __name__, url_prefix=url_prefix)
+
+    @q_bp.route("/logo-queue", methods=["GET"])
+    def api_logo_queue_list():
+        durum = request.args.get("durum", "")
+        items = fetch_logo_queue(get_conn, ensure_schema, durum=durum)
+        return jsonify({"ok": True, "items": items})
+
+    @q_bp.route("/logo-queue/transfer", methods=["POST"])
+    def api_logo_queue_transfer():
+        data = request.get_json(silent=True) or {}
+        ids = data.get("ids") or []
+        transfer_all = bool(data.get("all"))
+        if not transfer_all and not ids:
+            return jsonify({"ok": False, "mesaj": "Aktarılacak kayıt seçilmedi."}), 400
+        updated = transfer_logo_queue_ids(
+            get_conn,
+            ensure_schema,
+            [] if transfer_all else ids,
+            is_retry=False,
+        )
+        return jsonify({"ok": True, "updated_count": len(updated), "items": updated})
+
+    @q_bp.route("/logo-queue/retry", methods=["POST"])
+    def api_logo_queue_retry():
+        data = request.get_json(silent=True) or {}
+        ids = data.get("ids") or []
+        if not ids:
+            return jsonify({"ok": False, "mesaj": "Tekrar denenecek kayıt seçilmedi."}), 400
+        updated = transfer_logo_queue_ids(get_conn, ensure_schema, ids, is_retry=True)
+        return jsonify({"ok": True, "updated_count": len(updated), "items": updated})
+
+    return q_bp
+
+
+def register_barkod_queue_routes(bp, get_conn, ensure_schema=None):
+    # Blueprint zaten kaydedildiyse üzerine route ekleme (AssertionError önlemi)
+    if getattr(bp, "_dzg_queue_registered", False):
+        return
+    setattr(bp, "_dzg_queue_registered", True)
+
     @bp.route("/api/logo-queue", methods=["GET"])
-    @barkod_auth_required
-    def api_logo_queue():
-        status = (request.args.get("status") or "").strip().lower()
-        conn = None
-        try:
-            conn = get_pg_conn()
-            with conn:
-                with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-                    ensure_schema_fn(cur)
-                    if status in ("bekliyor", "hata", "aktarildi"):
-                        cur.execute("""
-                            SELECT id, kaynak_tablo, kaynak_id, islem_tipi, durum,
-                                   hata_mesaji, deneme_sayisi, olusturma_tarihi, aktarim_tarihi
-                            FROM b2b_logo_kuyrugu
-                            WHERE durum = %s
-                            ORDER BY id DESC LIMIT 100
-                        """, (status,))
-                    else:
-                        cur.execute("""
-                            SELECT id, kaynak_tablo, kaynak_id, islem_tipi, durum,
-                                   hata_mesaji, deneme_sayisi, olusturma_tarihi, aktarim_tarihi
-                            FROM b2b_logo_kuyrugu
-                            ORDER BY id DESC LIMIT 100
-                        """)
-                    rows = cur.fetchall()
-                    for r in rows:
-                        for k in ("olusturma_tarihi", "aktarim_tarihi"):
-                            if r.get(k) is not None:
-                                r[k] = str(r[k])[:19]
-                    return jsonify({"ok": True, "rows": rows})
-        except Exception as e:
-            return jsonify({"ok": False, "error": str(e)}), 500
-        finally:
-            if conn:
-                conn.close()
-
-    @bp.route("/api/logo-queue/<int:queue_id>/retry", methods=["POST"])
-    @barkod_auth_required
-    def api_logo_queue_retry(queue_id):
-        conn = None
-        try:
-            conn = get_pg_conn()
-            with conn:
-                with conn.cursor() as cur:
-                    ensure_schema_fn(cur)
-                    cur.execute("""
-                        UPDATE b2b_logo_kuyrugu
-                        SET durum = 'bekliyor', hata_mesaji = NULL
-                        WHERE id = %s
-                    """, (queue_id,))
-                    if cur.rowcount == 0:
-                        return jsonify({"ok": False, "error": "Kayıt bulunamadı"}), 404
-            return jsonify({"ok": True, "id": queue_id})
-        except Exception as e:
-            return jsonify({"ok": False, "error": str(e)}), 500
-        finally:
-            if conn:
-                conn.close()
-
-    @bp.route("/api/counts", methods=["GET"])
-    @barkod_auth_required
-    def api_counts():
-        conn = None
-        try:
-            conn = get_pg_conn()
-            with conn:
-                with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-                    ensure_schema_fn(cur)
-                    cur.execute("""
-                        SELECT h.id, h.referans_no, h.miktar AS fark, h.aciklama, h.olusturma_tarihi,
-                               u.stok_kodu, u.urun_adi, u.stok_adedi AS guncel_stok
-                        FROM b2b_stok_hareketleri h
-                        LEFT JOIN b2b_urunler u ON u.id = h.urun_id
-                        WHERE h.hareket_tipi = 'SAYIM_FARK'
-                        ORDER BY h.id DESC LIMIT 100
-                    """)
-                    rows = cur.fetchall()
-                    for r in rows:
-                        if r.get("olusturma_tarihi") is not None:
-                            r["olusturma_tarihi"] = str(r["olusturma_tarihi"])[:19]
-                    return jsonify({"ok": True, "rows": rows})
-        except Exception as e:
-            return jsonify({"ok": False, "error": str(e)}), 500
-        finally:
-            if conn:
-                conn.close()
+    def _bp_logo_queue():
+        items = fetch_logo_queue(get_conn, ensure_schema, durum=request.args.get("durum", ""))
+        return jsonify({"ok": True, "items": items})
