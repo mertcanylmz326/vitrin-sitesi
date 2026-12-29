@@ -178,6 +178,7 @@ def _get_ayarlar(cur):
             "ses_uyari": True,
             "titresim_uyari": True,
             "otomatik_odak": True,
+            "panel_sifre_hash": None,
         }
     return dict(row)
 
@@ -256,7 +257,8 @@ def barkod_login():
             ok = False
             if ayar.get("panel_sifre_hash"):
                 ok = check_password_hash(ayar["panel_sifre_hash"], sifre)
-            if ok or sifre == os.environ.get("DZG_BARKOD_PASS", ""):
+            env_pass = os.environ.get("DZG_BARKOD_PASS", "").strip()
+            if ok or (env_pass and sifre == env_pass):
                 session["dzg_barkod_auth"] = True
                 session["dzg_barkod_user"] = "Barkod Operatörü"
                 return redirect(f"{PANEL_PREFIX}?tab=overview")
@@ -290,6 +292,7 @@ def barkod_login():
 @barkod_panel_bp.route("/logout")
 def barkod_logout():
     session.pop("dzg_barkod_auth", None)
+    session.pop("dzg_barkod_user", None)
     return redirect(f"{PANEL_PREFIX}/login")
 
 
@@ -927,6 +930,37 @@ def panel_home():
                 conn.commit()
                 return redirect(f"{PANEL_PREFIX}?tab=settings&saved=1")
 
+            if action == "change_password":
+                mevcut_sifre = (request.form.get("current_password") or "").strip()
+                yeni_sifre = (request.form.get("new_password") or "").strip()
+                yeni_sifre_tekrar = (request.form.get("confirm_password") or "").strip()
+
+                if len(yeni_sifre) < 4:
+                    return redirect(f"{PANEL_PREFIX}?tab=settings&pw_err=short")
+                if yeni_sifre != yeni_sifre_tekrar:
+                    return redirect(f"{PANEL_PREFIX}?tab=settings&pw_err=mismatch")
+
+                ayar_row = _get_ayarlar(cur)
+                mevcut_hash = ayar_row.get("panel_sifre_hash") or ""
+                env_pass = os.environ.get("DZG_BARKOD_PASS", "").strip()
+                mevcut_ok = (
+                    (mevcut_hash and check_password_hash(mevcut_hash, mevcut_sifre))
+                    or (env_pass and mevcut_sifre == env_pass)
+                )
+                if not mevcut_ok:
+                    return redirect(f"{PANEL_PREFIX}?tab=settings&pw_err=wrong")
+
+                cur.execute(
+                    """
+                    UPDATE b2b_barkod_ayarlar
+                    SET panel_sifre_hash = %s, guncelleme_tarihi = CURRENT_TIMESTAMP
+                    WHERE id = 1
+                    """,
+                    (generate_password_hash(yeni_sifre),),
+                )
+                conn.commit()
+                return redirect(f"{PANEL_PREFIX}?tab=settings&pw_saved=1")
+
             if action == "add_product":
                 stok_kodu = request.form.get("stok_kodu", "").strip().upper()
                 barkod = request.form.get("barkod", "").strip() or stok_kodu
@@ -1107,7 +1141,7 @@ def panel_home():
       {% for key, label in nav %}
         <a class="nav-btn {{ 'active' if tab==key else '' }}" href="{{ prefix }}?tab={{ key }}">{{ label }}</a>
       {% endfor %}
-      <a class="nav-btn" href="/duzgunler/admin" style="margin-top:auto">Admin Panele Dön</a>
+      <a class="nav-btn" href="{{ prefix }}/logout" style="margin-top:auto">Çıkış Yap</a>
     </aside>
     <main>
       <div class="top-bar no-print">
@@ -1549,10 +1583,33 @@ def panel_home():
               <button class="btn btn-pri" type="submit">Ayarları Kaydet</button>
             </div>
           </form>
-          <div class="card">
-            <h3 style="margin:0 0 8px">A4 Test Barkod Sayfası</h3>
-            <p style="font-size:13px;color:var(--muted)">Mevcut ürünlerin barkodlarını tek sayfada yazdırıp kamera/HID test edin.</p>
-            <button class="btn" type="button" onclick="window.print()">A4 Test Sayfasını Aç / Yazdır</button>
+
+          <div style="display:flex;flex-direction:column;gap:16px">
+            <form class="card" method="post">
+              <input type="hidden" name="action" value="change_password">
+              <h3 style="margin:0 0 12px">Panel Şifresi Değiştir</h3>
+              {% if request.args.get('pw_saved') %}
+                <div class="pill pill-ok" style="margin-bottom:10px">Panel şifresi güncellendi.</div>
+              {% elif request.args.get('pw_err') == 'wrong' %}
+                <div class="pill pill-err" style="margin-bottom:10px">Mevcut şifre hatalı.</div>
+              {% elif request.args.get('pw_err') == 'mismatch' %}
+                <div class="pill pill-err" style="margin-bottom:10px">Yeni şifreler eşleşmiyor.</div>
+              {% elif request.args.get('pw_err') == 'short' %}
+                <div class="pill pill-err" style="margin-bottom:10px">Yeni şifre en az 4 karakter olmalı.</div>
+              {% endif %}
+              <div style="display:grid;gap:10px">
+                <input type="password" name="current_password" placeholder="Mevcut şifre" required>
+                <input type="password" name="new_password" placeholder="Yeni şifre" required>
+                <input type="password" name="confirm_password" placeholder="Yeni şifre (tekrar)" required>
+                <button class="btn btn-pri" type="submit">Şifreyi Güncelle</button>
+              </div>
+            </form>
+
+            <div class="card">
+              <h3 style="margin:0 0 8px">A4 Test Barkod Sayfası</h3>
+              <p style="font-size:13px;color:var(--muted)">Mevcut ürünlerin barkodlarını tek sayfada yazdırıp kamera/HID test edin.</p>
+              <button class="btn" type="button" onclick="window.print()">A4 Test Sayfasını Aç / Yazdır</button>
+            </div>
           </div>
         </div>
       {% endif %}
