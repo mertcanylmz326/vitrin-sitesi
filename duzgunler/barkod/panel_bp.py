@@ -278,7 +278,7 @@ def barkod_login():
       .err{background:#fee2e2;color:#991b1b;padding:10px;border-radius:8px;margin-bottom:14px;font-size:13px}
     </style></head><body>
     <form class="card" method="post">
-      <h2>StockPro Barkod Paneli</h2>
+      <h2>DÜZGÜNLER Barkod Paneli</h2>
       <p>Devam etmek için panel şifresini girin.</p>
       {% if error %}<div class="err">{{ error }}</div>{% endif %}
       <input type="password" name="password" placeholder="Panel şifresi" autofocus required>
@@ -1050,7 +1050,7 @@ def panel_home():
 
     template = """
     <!doctype html><html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>StockPro — Barkod & Stok Yönetimi</title>
+    <title>DÜZGÜNLER — Barkod & Stok Yönetimi</title>
     <style>
       :root{--bg:#f8fafc;--side:#0f172a;--pri:#1d4ed8;--border:#e2e8f0;--text:#0f172a;--muted:#64748b}
       *{box-sizing:border-box} body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);display:flex;min-height:100vh}
@@ -1086,7 +1086,7 @@ def panel_home():
       @media print{aside,.no-print{display:none!important} main{padding:0}}
     </style></head><body>
     <aside class="no-print">
-      <div class="brand">StockPro<div style="font-size:11px;color:#94a3b8;font-weight:400">Barkod & Stok Paneli</div></div>
+      <div class="brand">Düzgünler STOK<div style="font-size:11px;color:#94a3b8;font-weight:400">Barkod & Stok Paneli</div></div>
       {% set nav = [
         ('overview','Genel Bakış'),
         ('products','Ürünler'),
