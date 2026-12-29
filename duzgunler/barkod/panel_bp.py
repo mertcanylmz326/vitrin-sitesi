@@ -271,8 +271,8 @@ def barkod_login():
     <!doctype html><html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
     <title>Barkod Paneli Giriş</title>
     <style>
-      body{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}
-      .card{background:#fff;padding:32px;border-radius:14px;width:100%;max-width:380px;box-shadow:0 20px 50px rgba(0,0,0,.35)}
+      body{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px}
+      .card{background:#fff;padding:28px;border-radius:14px;width:100%;max-width:380px;box-shadow:0 20px 50px rgba(0,0,0,.35)}
       h2{margin:0 0 8px;font-size:20px;color:#0f172a} p{margin:0 0 20px;color:#64748b;font-size:14px}
       input{width:100%;padding:12px;border:1px solid #cbd5e1;border-radius:8px;font-size:15px;box-sizing:border-box;margin-bottom:14px}
       button{width:100%;padding:12px;background:#1d4ed8;color:#fff;border:0;border-radius:8px;font-size:15px;font-weight:600;cursor:pointer}
@@ -584,13 +584,13 @@ def sale_receipt(fis_id):
     <title>Fiş {{ fis.fis_no }}</title>
     <style>
       body{font-family:system-ui,-apple-system,sans-serif;background:#f1f5f9;margin:0;padding:24px;display:flex;flex-direction:column;align-items:center}
-      .receipt{width:340px;background:#fff;padding:22px;border:1px solid #cbd5e1;box-shadow:0 8px 24px rgba(15,23,42,.08)}
+      .receipt{width:100%;max-width:340px;background:#fff;padding:22px;border:1px solid #cbd5e1;box-shadow:0 8px 24px rgba(15,23,42,.08)}
       .badge{border:1px solid #0f172a;text-align:center;font-size:11px;font-weight:700;padding:6px;margin-bottom:12px}
       .center{text-align:center} .muted{color:#64748b;font-size:12px}
       hr{border:0;border-top:1px dashed #94a3b8;margin:12px 0}
-      .row{display:flex;justify-content:space-between;font-size:13px;margin:4px 0}
+      .row{display:flex;justify-content:space-between;font-size:13px;margin:4px 0;gap:8px}
       .total{display:flex;justify-content:space-between;font-size:16px;font-weight:800;margin-top:8px}
-      .actions{display:flex;gap:10px;margin-top:18px}
+      .actions{display:flex;gap:10px;margin-top:18px;flex-wrap:wrap;justify-content:center}
       button,a{padding:10px 16px;border-radius:8px;font-weight:600;text-decoration:none;cursor:pointer;border:1px solid #cbd5e1;font-size:14px}
       .btn-pri{background:#1d4ed8;color:#fff;border-color:#1d4ed8}
       .btn-sec{background:#fff;color:#0f172a}
@@ -944,7 +944,8 @@ def panel_home():
                 mevcut_hash = ayar_row.get("panel_sifre_hash") or ""
                 env_pass = os.environ.get("DZG_BARKOD_PASS", "").strip()
                 mevcut_ok = (
-                    (mevcut_hash and check_password_hash(mevcut_hash, mevcut_sifre))
+                    (not mevcut_hash and not env_pass)
+                    or (mevcut_hash and check_password_hash(mevcut_hash, mevcut_sifre))
                     or (env_pass and mevcut_sifre == env_pass)
                 )
                 if not mevcut_ok:
@@ -1090,21 +1091,28 @@ def panel_home():
     <title>Düzgünler STOK — Barkod & Stok Yönetimi</title>
     <style>
       :root{--bg:#f8fafc;--side:#0f172a;--pri:#1d4ed8;--border:#e2e8f0;--text:#0f172a;--muted:#64748b}
-      *{box-sizing:border-box} body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);display:flex;min-height:100vh}
-      aside{width:240px;background:var(--side);color:#cbd5e1;padding:20px 12px;flex-shrink:0;display:flex;flex-direction:column;gap:4px}
-      .brand{color:#fff;font-weight:700;font-size:17px;padding:6px 12px 18px;border-bottom:1px solid #1e293b;margin-bottom:8px}
+      *{box-sizing:border-box}
+      body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);min-height:100vh;overflow-x:hidden}
+      aside{position:fixed;top:0;left:0;bottom:0;width:250px;background:var(--side);color:#cbd5e1;padding:20px 12px;display:flex;flex-direction:column;gap:4px;z-index:1001;transform:translateX(-100%);transition:transform .22s ease;overflow-y:auto}
+      aside.open{transform:translateX(0)}
+      .side-backdrop{position:fixed;inset:0;background:rgba(15,23,42,.5);z-index:1000;display:none}
+      .side-backdrop.open{display:block}
+      .brand{color:#fff;font-weight:700;font-size:17px;padding:6px 12px 18px;border-bottom:1px solid #1e293b;margin-bottom:8px;display:flex;justify-content:space-between;align-items:center}
       .nav-btn{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:8px;color:#cbd5e1;text-decoration:none;font-size:14px}
       .nav-btn:hover{background:#1e293b;color:#fff}
       .nav-btn.active{background:var(--pri);color:#fff;font-weight:600}
-      main{flex:1;padding:24px;overflow:auto;min-width:0}
+      main{padding:20px;min-width:0;width:100%;transition:margin-left .22s ease}
       .top-bar{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px;flex-wrap:wrap;gap:12px}
+      .top-left{display:flex;align-items:center;gap:10px;min-width:0}
+      .top-actions{display:flex;gap:8px;flex-wrap:wrap}
       .cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:20px}
-      .card{background:#fff;border:1px solid var(--border);border-radius:12px;padding:18px;min-width:0}
+      .card{background:#fff;border:1px solid var(--border);border-radius:12px;padding:16px;min-width:0}
       .kpi-label{font-size:13px;color:var(--muted)} .kpi-val{font-size:28px;font-weight:800;margin-top:6px}
       .btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:9px 14px;border-radius:8px;border:1px solid var(--border);background:#fff;color:var(--text);font-size:13px;font-weight:600;cursor:pointer;text-decoration:none;white-space:nowrap}
       .btn-pri{background:var(--pri);color:#fff;border-color:var(--pri)}
       .btn-danger{background:#dc2626;color:#fff;border-color:#dc2626}
-      table{width:100%;border-collapse:collapse;font-size:13px}
+      .table-wrap{width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch}
+      table{width:100%;border-collapse:collapse;font-size:13px;min-width:620px}
       th,td{padding:10px 12px;border-bottom:1px solid var(--border);text-align:left}
       th{color:var(--muted);font-size:12px;text-transform:uppercase;background:#f8fafc}
       .row-crit{background:#fef2f2}
@@ -1112,19 +1120,36 @@ def panel_home():
       .pill-ok{background:#dcfce7;color:#166534} .pill-warn{background:#fef9c3;color:#854d0e} .pill-err{background:#fee2e2;color:#991b1b}
       .sel-bar{background:#eff6ff;border:1px solid #bfdbfe;padding:12px 16px;border-radius:10px;display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;flex-wrap:wrap;gap:10px}
       .filters{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px;align-items:center}
-      input,select,textarea{padding:9px 11px;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;background:#fff;min-width:0}
+      input,select,textarea{padding:9px 11px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px;background:#fff;min-width:0}
       .grid-2{display:grid;grid-template-columns:minmax(0,2fr) minmax(300px,1fr);gap:16px;align-items:start}
-      .modal-backdrop{position:fixed;inset:0;background:rgba(15,23,42,.55);display:none;align-items:center;justify-content:center;z-index:999}
+      .modal-backdrop{position:fixed;inset:0;background:rgba(15,23,42,.55);display:none;align-items:center;justify-content:center;z-index:1100;padding:12px}
       .modal-backdrop.open{display:flex}
-      .modal{background:#fff;border-radius:14px;padding:24px;width:100%;max-width:680px;max-height:90vh;overflow:auto}
-      .col-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:10px 0 18px}
-      .label-preview{border:1px solid #cbd5e1;border-radius:10px;padding:14px;text-align:center;background:#fff;width:240px;margin:0 auto}
+      .modal{background:#fff;border-radius:14px;padding:20px;width:100%;max-width:680px;max-height:90vh;overflow:auto}
+      .col-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:10px 0 18px}
+      .label-preview{border:1px solid #cbd5e1;border-radius:10px;padding:14px;text-align:center;background:#fff;width:100%;max-width:240px;margin:0 auto}
       .bars{height:48px;background:repeating-linear-gradient(90deg,#0f172a 0 2px,#fff 2px 4px,#0f172a 4px 7px,#fff 7px 8px);margin:8px 0}
-      @media (max-width:980px){.grid-2,.cards{grid-template-columns:1fr}}
-      @media print{aside,.no-print{display:none!important} main{padding:0}}
+      @media (min-width:981px){
+        body.side-open aside{transform:translateX(0)}
+        body.side-open main{margin-left:250px}
+        .side-backdrop{display:none!important}
+      }
+      @media (max-width:980px){
+        .grid-2,.cards{grid-template-columns:1fr}
+        main{padding:14px}
+        .filters{flex-direction:column;align-items:stretch}
+        .filters > *{width:100%}
+        .top-actions{width:100%}
+        .top-actions .btn{flex:1}
+        .col-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+      }
+      @media print{aside,.side-backdrop,.no-print{display:none!important} main{margin-left:0!important;padding:0}}
     </style></head><body>
-    <aside class="no-print">
-      <div class="brand">Düzgünler STOK<div style="font-size:11px;color:#94a3b8;font-weight:400">Barkod & Stok Paneli</div></div>
+    <div class="side-backdrop" id="sideBackdrop" onclick="closeSidebar()"></div>
+    <aside class="no-print" id="sideDrawer">
+      <div class="brand">
+        <div>Düzgünler STOK<div style="font-size:11px;color:#94a3b8;font-weight:400">Barkod & Stok Paneli</div></div>
+        <button class="btn" type="button" onclick="closeSidebar()" style="padding:4px 8px;font-size:12px">✕</button>
+      </div>
       {% set nav = [
         ('overview','Genel Bakış'),
         ('products','Ürünler'),
@@ -1139,17 +1164,20 @@ def panel_home():
         ('settings','Ayarlar')
       ] %}
       {% for key, label in nav %}
-        <a class="nav-btn {{ 'active' if tab==key else '' }}" href="{{ prefix }}?tab={{ key }}">{{ label }}</a>
+        <a class="nav-btn {{ 'active' if tab==key else '' }}" href="{{ prefix }}?tab={{ key }}" onclick="if(window.innerWidth<981)closeSidebar()">{{ label }}</a>
       {% endfor %}
       <a class="nav-btn" href="{{ prefix }}/logout" style="margin-top:auto">Çıkış Yap</a>
     </aside>
     <main>
       <div class="top-bar no-print">
-        <div>
-          <h2 style="margin:0">{{ dict(nav).get(tab, 'Genel Bakış') }}</h2>
-          <div style="font-size:12px;color:var(--muted)">{{ ayar.isletme_adi }}</div>
+        <div class="top-left">
+          <button class="btn" type="button" id="menuToggleBtn" onclick="toggleSidebar()">☰ Menü</button>
+          <div>
+            <h2 style="margin:0;font-size:20px">{{ dict(nav).get(tab, 'Genel Bakış') }}</h2>
+            <div style="font-size:12px;color:var(--muted)">{{ ayar.isletme_adi }}</div>
+          </div>
         </div>
-        <div style="display:flex;gap:8px">
+        <div class="top-actions">
           <a class="btn" href="{{ prefix }}?tab=scan">Hızlı Okut</a>
           <a class="btn" href="{{ prefix }}?tab=settings&print_test=1">Test Barkod Sayfası</a>
         </div>
@@ -1164,7 +1192,7 @@ def panel_home():
         </div>
         <div class="card">
           <h3 style="margin:0 0 12px">Son İşlemler (Satış, Giriş ve Çıkış)</h3>
-          <table><thead><tr><th>İşlem No</th><th>Tarih</th><th>Ürün</th><th>Tür</th><th>Miktar</th><th>Önceki</th><th>Sonraki</th></tr></thead><tbody>
+          <div class="table-wrap"><table><thead><tr><th>İşlem No</th><th>Tarih</th><th>Ürün</th><th>Tür</th><th>Miktar</th><th>Önceki</th><th>Sonraki</th></tr></thead><tbody>
           {% for h in overview_islemler %}
             <tr>
               <td>{{ h.islem_no or h.referans_no or h.id }}</td>
@@ -1176,7 +1204,7 @@ def panel_home():
               <td>{{ h.sonraki_stok }}</td>
             </tr>
           {% endfor %}
-          </tbody></table>
+          </tbody></table></div>
         </div>
 
       {% elif tab == 'products' %}
@@ -1184,12 +1212,12 @@ def panel_home():
           <div class="card">
             <div class="top-bar no-print">
               <h3>Ürün Listesi Yazdırma Ön İzlemesi ({{ urunler|length }} Ürün)</h3>
-              <div style="display:flex;gap:8px">
+              <div class="top-actions">
                 <a class="btn" href="{{ prefix }}?tab=products">Ürünlere Dön</a>
                 <button class="btn btn-pri" onclick="window.print()">Yazdır</button>
               </div>
             </div>
-            <table><thead><tr><th>Ürün Kodu</th><th>Ürün Adı</th><th>Barkod</th><th>Kategori</th><th>Alış Fiyatı</th><th>Satış Fiyatı</th><th>Mevcut Stok</th><th>Min. Stok</th><th>Durum</th></tr></thead><tbody>
+            <div class="table-wrap"><table><thead><tr><th>Ürün Kodu</th><th>Ürün Adı</th><th>Barkod</th><th>Kategori</th><th>Alış Fiyatı</th><th>Satış Fiyatı</th><th>Mevcut Stok</th><th>Min. Stok</th><th>Durum</th></tr></thead><tbody>
             {% for u in urunler %}
               {% set crit = (u.stok_adedi or 0) <= (u.min_stok or 10) %}
               <tr class="{{ 'row-crit' if crit else '' }}">
@@ -1199,11 +1227,11 @@ def panel_home():
                 <td>{{ 'Aktif' if u.aktif is not false else 'Pasif' }}</td>
               </tr>
             {% endfor %}
-            </tbody></table>
+            </tbody></table></div>
           </div>
         {% else %}
           <div class="top-bar">
-            <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <div class="top-actions">
               <button class="btn" type="button" onclick="printSelected()">Yazdır</button>
               <a class="btn" href="{{ prefix }}?tab=generate">Toplu Etiket</a>
               <button class="btn" type="button" onclick="openExportModal()">Dışa Aktar</button>
@@ -1212,7 +1240,7 @@ def panel_home():
           </div>
           <div class="sel-bar">
             <div><strong id="selCount">0</strong> ürün seçildi</div>
-            <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <div class="top-actions">
               <button class="btn btn-pri" type="button" onclick="openExportModal('selected')">Seçilenleri Dışa Aktar</button>
               <button class="btn" type="button" onclick="printSelected()">Seçili Listeyi Yazdır</button>
               <a class="btn" href="{{ prefix }}?tab=generate">Seçili Etiketleri Yazdır</a>
@@ -1221,7 +1249,7 @@ def panel_home():
           </div>
           <form class="card filters" method="get">
             <input type="hidden" name="tab" value="products">
-            <input type="text" name="q" value="{{ q }}" placeholder="Ürün adı, kodu veya barkod okutun..." style="flex:1;min-width:220px">
+            <input type="text" name="q" value="{{ q }}" placeholder="Ürün adı, kodu veya barkod okutun..." style="flex:1;min-width:200px">
             <select name="kategori">
               <option value="">Tüm Kategoriler</option>
               {% for k in kategoriler %}<option value="{{ k }}" {{ 'selected' if kat==k else '' }}>{{ k }}</option>{% endfor %}
@@ -1231,11 +1259,11 @@ def panel_home():
               <option value="aktif" {{ 'selected' if durum_f=='aktif' else '' }}>Aktif</option>
               <option value="pasif" {{ 'selected' if durum_f=='pasif' else '' }}>Pasif</option>
             </select>
-            <label><input type="checkbox" name="kritik" value="1" {{ 'checked' if kritik_f else '' }}> Kritik Stok</label>
+            <label style="display:inline-flex;align-items:center;gap:6px"><input type="checkbox" name="kritik" value="1" {{ 'checked' if kritik_f else '' }}> Kritik Stok</label>
             <button class="btn btn-pri" type="submit">Filtrele</button>
           </form>
           <div class="card">
-            <table><thead><tr>
+            <div class="table-wrap"><table><thead><tr>
               <th><input type="checkbox" id="chkAll" onchange="toggleAll(this)"></th>
               <th>Ürün</th><th>Barkod / Kod</th><th>Kategori</th><th>Alış / Satış</th><th>Stok</th><th>Durum</th>
             </tr></thead><tbody>
@@ -1251,7 +1279,7 @@ def panel_home():
                 <td><span class="pill pill-ok">{{ 'Aktif' if u.aktif is not false else 'Pasif' }}</span></td>
               </tr>
             {% endfor %}
-            </tbody></table>
+            </tbody></table></div>
           </div>
         {% endif %}
 
@@ -1261,13 +1289,13 @@ def panel_home():
             <div class="card" style="margin-bottom:16px">
               <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px">
                 <strong>Barkod Okutun</strong>
-                <div style="display:flex;gap:8px;align-items:center;font-size:12px">
+                <div style="display:flex;gap:8px;align-items:center;font-size:12px;flex-wrap:wrap">
                   <button class="btn" type="button" id="btnSound">Ses Açık</button>
                   <button class="btn" type="button" id="btnVib">Titreşim Açık</button>
-                  <label><input type="checkbox" id="chkAutoFocus" {{ 'checked' if ayar.otomatik_odak else '' }}> Otomatik Odak</label>
+                  <label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="chkAutoFocus" {{ 'checked' if ayar.otomatik_odak else '' }}> Otomatik Odak</label>
                 </div>
               </div>
-              <div style="display:flex;gap:8px">
+              <div class="filters" style="margin:0">
                 <input type="text" id="scanInput" placeholder="Barkod veya ürün kodu okutun..." style="flex:1" autofocus>
                 <button class="btn btn-pri" type="button" onclick="doLookup()">Okut / Ekle</button>
                 <button class="btn" type="button" onclick="openCam('scanInput')">Kamera</button>
@@ -1290,7 +1318,7 @@ def panel_home():
           <div class="card">
             <h3 style="margin:0 0 12px">Son Okutmalar</h3>
             {% for o in son_okutmalar %}
-              <div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--border);font-size:13px">
+              <div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--border);font-size:13px;gap:8px">
                 <div><strong>{{ o.barkod }}</strong><div style="color:var(--muted)">{{ o.urun_adi or 'Tanımsız Barkod' }}</div></div>
                 <span class="pill {{ 'pill-ok' if o.bulundu else 'pill-err' }}">{{ 'Bulundu' if o.bulundu else 'Yok' }}</span>
               </div>
@@ -1301,7 +1329,7 @@ def panel_home():
       {% elif tab == 'generate' %}
         <div class="grid-2">
           <div class="card">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
+            <div class="top-bar">
               <h3 style="margin:0">Hızlı Barkod & Etiket Oluşturucu</h3>
               <button class="btn btn-pri" type="button" onclick="autoGenBarcode()">+ Otomatik Dahili Barkod Üret</button>
             </div>
@@ -1332,10 +1360,10 @@ def panel_home():
               {% for n in [1,6,12,24] %}<button class="btn" type="button" onclick="setLabelCount({{ n }})">{{ n }}</button>{% endfor %}
             </div>
             <div class="filters">
-              <label><input type="checkbox" id="chkShowName" checked onchange="renderLabels()"> Ürün adını etikette göster</label>
-              <label><input type="checkbox" id="chkShowPrice" checked onchange="renderLabels()"> Satış fiyatını etikette göster</label>
+              <label style="display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="chkShowName" checked onchange="renderLabels()"> Ürün adını etikette göster</label>
+              <label style="display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="chkShowPrice" checked onchange="renderLabels()"> Satış fiyatını etikette göster</label>
             </div>
-            <div style="display:flex;gap:8px">
+            <div class="top-actions">
               <button class="btn btn-pri" type="button" onclick="window.print()">Tarayıcıdan Yazdır</button>
               <button class="btn" type="button" onclick="window.print()">PDF İndir</button>
             </div>
@@ -1365,7 +1393,7 @@ def panel_home():
         </div>
         <div class="card">
           <h3 style="margin:0 0 12px">{{ 'Son Stok Girişleri' if is_in else 'Son Stok Çıkışları' }}</h3>
-          <table><thead><tr><th>İşlem No</th><th>Tarih</th><th>Ürün</th><th>Barkod</th><th>Miktar</th><th>Önceki</th><th>Sonraki</th><th>Kullanıcı</th></tr></thead><tbody>
+          <div class="table-wrap"><table><thead><tr><th>İşlem No</th><th>Tarih</th><th>Ürün</th><th>Barkod</th><th>Miktar</th><th>Önceki</th><th>Sonraki</th><th>Kullanıcı</th></tr></thead><tbody>
           {% for h in (son_girisler if is_in else son_cikislar) %}
             <tr>
               <td>{{ h.islem_no or h.referans_no }}</td>
@@ -1374,7 +1402,7 @@ def panel_home():
               <td>{{ h.onceki_stok }}</td><td>{{ h.sonraki_stok }}</td><td>{{ h.kullanici }}</td>
             </tr>
           {% endfor %}
-          </tbody></table>
+          </tbody></table></div>
         </div>
 
       {% elif tab == 'sales' %}
@@ -1388,7 +1416,7 @@ def panel_home():
         <div class="grid-2" style="margin-bottom:18px">
           <div class="card">
             <h3 style="margin:0 0 12px">Satış Sepeti (<span id="cartCount">0</span> kalem)</h3>
-            <table><thead><tr><th>Ürün</th><th>Birim Fiyat</th><th>Miktar</th><th>Tutar</th><th>Kaldır</th></tr></thead><tbody id="cartBody"></tbody></table>
+            <div class="table-wrap"><table><thead><tr><th>Ürün</th><th>Birim Fiyat</th><th>Miktar</th><th>Tutar</th><th>Kaldır</th></tr></thead><tbody id="cartBody"></tbody></table></div>
           </div>
           <div class="card">
             <div style="display:flex;justify-content:space-between;align-items:center"><strong>Satış Özeti</strong><span class="pill">Kasa</span></div>
@@ -1407,7 +1435,7 @@ def panel_home():
             <h3 style="margin:0">Son Satış Fişleri</h3>
             <button class="btn" type="button" onclick="window.print()">Satış Raporu PDF</button>
           </div>
-          <table><thead><tr><th>Fiş No</th><th>Ödeme</th><th>Kalem / Miktar</th><th>Toplam Tutar</th><th>Tarih</th><th>Fiş</th></tr></thead><tbody>
+          <div class="table-wrap"><table><thead><tr><th>Fiş No</th><th>Ödeme</th><th>Kalem / Miktar</th><th>Toplam Tutar</th><th>Tarih</th><th>Fiş</th></tr></thead><tbody>
           {% for f in satis_fisleri %}
             <tr>
               <td><strong>{{ f.fis_no }}</strong></td>
@@ -1418,7 +1446,7 @@ def panel_home():
               <td><a href="{{ prefix }}/sales/{{ f.id }}/receipt">Yazdır / Gör</a></td>
             </tr>
           {% endfor %}
-          </tbody></table>
+          </tbody></table></div>
         </div>
 
       {% elif tab == 'counts' %}
@@ -1429,7 +1457,7 @@ def panel_home():
                 <h3 style="margin:0">{{ aktif_sayim.sayim_no }} <span class="pill pill-warn">{{ aktif_sayim.durum }}</span></h3>
                 <div style="font-size:12px;color:var(--muted)">Oluşturan: {{ aktif_sayim.baslatan }}</div>
               </div>
-              <div style="display:flex;gap:8px">
+              <div class="top-actions">
                 <button class="btn" type="button" onclick="window.print()">Fark Raporu PDF</button>
                 <a class="btn" href="{{ prefix }}?tab=counts">Listeye Dön</a>
               </div>
@@ -1441,7 +1469,7 @@ def panel_home():
             </div>
           </div>
           <div class="card">
-            <table><thead><tr><th>Ürün Adı</th><th>Barkod</th><th>Sistem Stoğu</th><th>Sayılan Stok</th><th>Eksik</th><th>Fazla</th><th>Durum</th><th>İşlem</th></tr></thead><tbody>
+            <div class="table-wrap"><table><thead><tr><th>Ürün Adı</th><th>Barkod</th><th>Sistem Stoğu</th><th>Sayılan Stok</th><th>Eksik</th><th>Fazla</th><th>Durum</th><th>İşlem</th></tr></thead><tbody>
             {% for k in sayim_kalemleri %}
               {% set diff = (k.sayilan_stok or 0) - (k.sistem_stok or 0) %}
               <tr>
@@ -1455,7 +1483,7 @@ def panel_home():
                 <td><button class="btn btn-danger" type="button" onclick="deleteCountItem({{ aktif_sayim.id }}, {{ k.id }})">Sil</button></td>
               </tr>
             {% endfor %}
-            </tbody></table>
+            </tbody></table></div>
             <div style="margin-top:16px;text-align:right">
               <button class="btn btn-pri" type="button" onclick="finishCount({{ aktif_sayim.id }})">Sayımı Tamamla & Fark Raporu Oluştur</button>
             </div>
@@ -1471,12 +1499,12 @@ def panel_home():
           <div class="card">
             <div class="top-bar">
               <h3 style="margin:0">Sayım Oturumları</h3>
-              <div style="display:flex;gap:8px">
+              <div class="top-actions">
                 <button class="btn" type="button" onclick="window.print()">Sayım Raporu PDF</button>
                 <button class="btn" type="button" onclick="window.print()">Sayım Farkları PDF</button>
               </div>
             </div>
-            <table><thead><tr><th>Sayım No</th><th>Durum</th><th>Başlatan</th><th>Onaylayan</th><th>Tarih</th><th>İşlem</th></tr></thead><tbody>
+            <div class="table-wrap"><table><thead><tr><th>Sayım No</th><th>Durum</th><th>Başlatan</th><th>Onaylayan</th><th>Tarih</th><th>İşlem</th></tr></thead><tbody>
             {% for s in sayim_oturumlari %}
               <tr>
                 <td><strong>{{ s.sayim_no }}</strong></td>
@@ -1486,7 +1514,7 @@ def panel_home():
                 <td><a class="btn btn-pri" href="{{ prefix }}?tab=counts&sayim_id={{ s.id }}">{{ 'Fark Raporunu Gör' if s.durum=='tamamlandi' else 'Sayıma Devam Et' }}</a></td>
               </tr>
             {% endfor %}
-            </tbody></table>
+            </tbody></table></div>
           </div>
         {% endif %}
 
@@ -1494,13 +1522,13 @@ def panel_home():
         <div class="card">
           <div class="top-bar">
             <h3 style="margin:0">Stok ve Barkod İşlem Geçmişi</h3>
-            <div style="display:flex;gap:8px">
+            <div class="top-actions">
               <button class="btn" type="button" onclick="exportHistoryCsv()">CSV</button>
               <button class="btn" type="button" onclick="window.print()">PDF</button>
               <button class="btn" type="button" onclick="window.print()">Yazdır</button>
             </div>
           </div>
-          <table><thead><tr><th>İşlem No</th><th>Tarih ve Saat</th><th>Ürün Adı</th><th>Barkod</th><th>İşlem Türü</th><th>Miktar</th><th>Önceki Stok</th><th>Sonraki Stok</th><th>Kullanıcı</th><th>Açıklama</th></tr></thead><tbody>
+          <div class="table-wrap"><table><thead><tr><th>İşlem No</th><th>Tarih ve Saat</th><th>Ürün Adı</th><th>Barkod</th><th>İşlem Türü</th><th>Miktar</th><th>Önceki Stok</th><th>Sonraki Stok</th><th>Kullanıcı</th><th>Açıklama</th></tr></thead><tbody>
           {% for h in hareketler %}
             <tr>
               <td>{{ h.islem_no or h.referans_no }}</td>
@@ -1512,7 +1540,7 @@ def panel_home():
               <td>{{ h.kullanici }}</td><td>{{ h.aciklama or '' }}</td>
             </tr>
           {% endfor %}
-          </tbody></table>
+          </tbody></table></div>
         </div>
 
       {% elif tab == 'logo-queue' %}
@@ -1525,12 +1553,12 @@ def panel_home():
               <a class="btn {{ 'btn-pri' if queue_durum=='aktarildi' else '' }}" href="{{ prefix }}?tab=logo-queue&queue_durum=aktarildi">Aktarıldı</a>
               <a class="btn {{ 'btn-pri' if queue_durum=='hatali' else '' }}" href="{{ prefix }}?tab=logo-queue&queue_durum=hatali">Hatalı</a>
             </div>
-            <div style="display:flex;gap:8px">
+            <div class="top-actions">
               <button class="btn btn-pri" type="button" onclick="transferQueue(false)">Seçileni Aktar</button>
               <button class="btn" type="button" onclick="transferQueue(true)">Tümünü Aktar</button>
             </div>
           </div>
-          <table><thead><tr><th><input type="checkbox" onclick="toggleQueueAll(this)"></th><th>ID</th><th>İşlem Tipi</th><th>Kaynak</th><th>Durum</th><th>Deneme</th><th>Tarih</th><th>Aksiyon</th></tr></thead><tbody>
+          <div class="table-wrap"><table><thead><tr><th><input type="checkbox" onclick="toggleQueueAll(this)"></th><th>ID</th><th>İşlem Tipi</th><th>Kaynak</th><th>Durum</th><th>Deneme</th><th>Tarih</th><th>Aksiyon</th></tr></thead><tbody>
           {% for q in logo_kuyrugu %}
             <tr>
               <td><input type="checkbox" class="q-chk" value="{{ q.id }}"></td>
@@ -1546,7 +1574,7 @@ def panel_home():
               </td>
             </tr>
           {% endfor %}
-          </tbody></table>
+          </tbody></table></div>
         </div>
 
       {% elif tab == 'settings' %}
@@ -1576,10 +1604,10 @@ def panel_home():
                 </label>
               </div>
               <label>Fiş Alt Bilgisi<br><input name="fis_alt_bilgisi" value="{{ ayar.fis_alt_bilgisi }}" style="width:100%"></label>
-              <label><input type="checkbox" name="demo_fis_etiketi" value="1" {{ 'checked' if ayar.demo_fis_etiketi else '' }}> Fiş üstünde "SATIŞ FİŞİ — MALİ DEĞERİ YOKTUR" bandı göster</label>
-              <label><input type="checkbox" name="ses_uyari" value="1" {{ 'checked' if ayar.ses_uyari else '' }}> Barkod okutmada sesli uyarı çalsın</label>
-              <label><input type="checkbox" name="titresim_uyari" value="1" {{ 'checked' if ayar.titresim_uyari else '' }}> Mobil cihazlarda kısa titreşim uyarısı verilsin</label>
-              <label><input type="checkbox" name="otomatik_odak" value="1" {{ 'checked' if ayar.otomatik_odak else '' }}> Barkod giriş alanına otomatik odaklanılsın</label>
+              <label style="display:inline-flex;align-items:center;gap:6px"><input type="checkbox" name="demo_fis_etiketi" value="1" {{ 'checked' if ayar.demo_fis_etiketi else '' }}> Fiş üstünde "SATIŞ FİŞİ — MALİ DEĞERİ YOKTUR" bandı göster</label>
+              <label style="display:inline-flex;align-items:center;gap:6px"><input type="checkbox" name="ses_uyari" value="1" {{ 'checked' if ayar.ses_uyari else '' }}> Barkod okutmada sesli uyarı çalsın</label>
+              <label style="display:inline-flex;align-items:center;gap:6px"><input type="checkbox" name="titresim_uyari" value="1" {{ 'checked' if ayar.titresim_uyari else '' }}> Mobil cihazlarda kısa titreşim uyarısı verilsin</label>
+              <label style="display:inline-flex;align-items:center;gap:6px"><input type="checkbox" name="otomatik_odak" value="1" {{ 'checked' if ayar.otomatik_odak else '' }}> Barkod giriş alanına otomatik odaklanılsın</label>
               <button class="btn btn-pri" type="submit">Ayarları Kaydet</button>
             </div>
           </form>
@@ -1616,7 +1644,7 @@ def panel_home():
 
       <div class="modal-backdrop" id="exportModal">
         <div class="modal">
-          <div class="top-bar"><h3 style="margin:0">Ürün Dışa Aktarma Merkezi</h3><button class="btn" type="button" onclick="closeExportModal()">X</button></div>
+          <div class="top-bar"><h3 style="margin:0">Ürün Dışa Aktarma Merkezi</h3><button class="btn" type="button" onclick="closeExportModal()">✕</button></div>
           <div style="font-size:12px;color:var(--muted);margin-bottom:6px">1. DOSYA FORMATI</div>
           <div style="display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap">
             <button class="btn btn-pri" type="button" data-fmt="xlsx" onclick="pickFmt(this)">Excel (.xlsx / CSV)</button>
@@ -1625,7 +1653,7 @@ def panel_home():
             <button class="btn" type="button" data-fmt="csv" onclick="pickFmt(this)">CSV (.csv)</button>
           </div>
           <div style="font-size:12px;color:var(--muted);margin-bottom:6px">2. DIŞA AKTARMA KAPSAMI</div>
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:14px">
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px;margin-bottom:14px">
             <label class="btn"><input type="radio" name="expScope" value="all"> Tüm ürünleri dışa aktar</label>
             <label class="btn"><input type="radio" name="expScope" value="selected" checked> Seçili ürünler (<span id="expSelCount">0</span>)</label>
             <label class="btn"><input type="radio" name="expScope" value="filtered"> Filtrelenen ürünler</label>
@@ -1644,7 +1672,7 @@ def panel_home():
             <label><input type="checkbox" class="exp-col" value="liste_fiyati" checked> Satış Fiyatı</label>
             <label><input type="checkbox" class="exp-col" value="aktif" checked> Ürün Durumu</label>
           </div>
-          <div style="display:flex;justify-content:flex-end;gap:8px">
+          <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap">
             <button class="btn" type="button" onclick="closeExportModal()">Vazgeç</button>
             <button class="btn btn-pri" type="button" onclick="runExport()">İndir / Oluştur</button>
           </div>
@@ -1654,8 +1682,8 @@ def panel_home():
       <div class="modal-backdrop" id="addProdModal">
         <form class="modal" method="post">
           <input type="hidden" name="action" value="add_product">
-          <div class="top-bar"><h3 style="margin:0">Yeni Ürün Ekle</h3><button class="btn" type="button" onclick="document.getElementById('addProdModal').classList.remove('open')">X</button></div>
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+          <div class="top-bar"><h3 style="margin:0">Yeni Ürün Ekle</h3><button class="btn" type="button" onclick="document.getElementById('addProdModal').classList.remove('open')">✕</button></div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px">
             <input name="stok_kodu" placeholder="Ürün Kodu (örn: DZG-101)" required>
             <input name="barkod" placeholder="Barkod (boşsa kod kullanılır)">
             <input name="urun_adi" placeholder="Ürün Adı" required style="grid-column:1/-1">
@@ -1688,6 +1716,24 @@ def panel_home():
       let camStream = null, camTimer = null, camTargetId = null;
 
       function fmtTry(v){ return Number(v || 0).toFixed(2).replace('.', ','); }
+
+      window.toggleSidebar = function(){
+        const aside = document.getElementById('sideDrawer');
+        const backdrop = document.getElementById('sideBackdrop');
+        if(window.innerWidth >= 981){
+          document.body.classList.toggle('side-open');
+        } else {
+          const open = !aside.classList.contains('open');
+          aside.classList.toggle('open', open);
+          if(backdrop) backdrop.classList.toggle('open', open);
+        }
+      };
+      window.closeSidebar = function(){
+        const aside = document.getElementById('sideDrawer');
+        const backdrop = document.getElementById('sideBackdrop');
+        if(aside) aside.classList.remove('open');
+        if(backdrop) backdrop.classList.remove('open');
+      };
 
       window.getSelectedIds = function(){ return [...document.querySelectorAll('.row-chk:checked')].map(c=>Number(c.value)); };
       window.updateSelCount = function(){ const el=document.getElementById('selCount'); if(el) el.textContent = window.getSelectedIds().length; };
@@ -1802,7 +1848,7 @@ def panel_home():
         let qty = 0, total = 0;
         body.innerHTML = cart.map((item,i)=>{
           const line = item.birim_fiyat * item.miktar; qty += item.miktar; total += line;
-          return `<tr><td>${item.urun_adi}</td><td>${fmtTry(item.birim_fiyat)} ₺</td><td>${item.miktar}</td><td>${fmtTry(line)} ₺</td><td><button class="btn" type="button" onclick="removeCartItem(${i})">X</button></td></tr>`;
+          return `<tr><td>${item.urun_adi}</td><td>${fmtTry(item.birim_fiyat)} ₺</td><td>${item.miktar}</td><td>${fmtTry(line)} ₺</td><td><button class="btn" type="button" onclick="removeCartItem(${i})">✕</button></td></tr>`;
         }).join('') || '<tr><td colspan="5" style="text-align:center;color:#64748b">Sepet boş.</td></tr>';
         document.getElementById('cartCount').textContent = cart.length;
         document.getElementById('cartQty').textContent = qty;
@@ -1899,7 +1945,16 @@ def panel_home():
         document.getElementById('camModal').classList.remove('open');
       };
 
+      document.addEventListener('keydown', function(e){
+        if(e.key === 'Escape'){
+          window.closeSidebar();
+          document.querySelectorAll('.modal-backdrop.open').forEach(m=>m.classList.remove('open'));
+          window.closeCam();
+        }
+      });
+
       document.addEventListener('DOMContentLoaded', function(){
+        if(window.innerWidth >= 981) document.body.classList.add('side-open');
         window.renderCart();
         window.renderLabels();
         const saleInp = document.getElementById('saleInput');
