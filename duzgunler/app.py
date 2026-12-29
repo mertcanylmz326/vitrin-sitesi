@@ -1,6 +1,6 @@
 import csv
 import hmac
-import importlib.util
+import importlib
 import io
 import json
 import os
@@ -1597,14 +1597,12 @@ def admin_barkod_sifre():
         flash("Barkod paneli şifresi en az 4 karakter olmalıdır.", "danger")
         return _admin_redirect("araclar")
 
-    barkod_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "barkod")
-    auth_path = os.path.join(barkod_dir, "barkod_auth.py")
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+
     try:
-        if barkod_dir not in sys.path:
-            sys.path.insert(0, barkod_dir)
-        spec = importlib.util.spec_from_file_location("dzg_barkod_auth_admin", auth_path)
-        auth_mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(auth_mod)
+        auth_mod = importlib.import_module("duzgunler.barkod.barkod_auth")
         auth_mod.update_panel_password_in_db(yeni_sifre, get_db_connection)
         flash("Barkod paneli giriş şifresi veritabanında güncellendi.", "success")
     except Exception as e:
@@ -2258,18 +2256,15 @@ def _load_barkod_modules():
     if not os.path.exists(panel_path):
         raise FileNotFoundError(f"panel_bp.py bulunamadı: {panel_path}")
 
-    if barkod_dir not in sys.path:
-        sys.path.insert(0, barkod_dir)
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
 
-    spec_p = importlib.util.spec_from_file_location("dzg_barkod_panel_bp", panel_path)
-    panel_mod = importlib.util.module_from_spec(spec_p)
-    spec_p.loader.exec_module(panel_mod)
+    panel_mod = importlib.import_module("duzgunler.barkod.panel_bp")
 
     queue_mod = None
     if os.path.exists(queue_path):
-        spec_q = importlib.util.spec_from_file_location("dzg_barkod_queue_ext", queue_path)
-        queue_mod = importlib.util.module_from_spec(spec_q)
-        spec_q.loader.exec_module(queue_mod)
+        queue_mod = importlib.import_module("duzgunler.barkod.barkod_queue_ext")
 
     return panel_mod, queue_mod
 
