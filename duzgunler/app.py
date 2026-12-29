@@ -2281,19 +2281,46 @@ def _attach_barkod_to_app(flask_app):
         return
 
     bp = panel_mod.barkod_panel_bp
-    already_registered = bp.name in flask_app.blueprints
-
-    if queue_mod and hasattr(queue_mod, "register_barkod_queue_routes"):
-        if not already_registered and "duzgunler_barkod_panel.api_logo_queue" not in flask_app.view_functions:
-            queue_mod.register_barkod_queue_routes(bp, panel_mod.get_pg_conn, panel_mod._ensure_schema)
 
     if hasattr(panel_mod, "init_barkod_panel"):
         if "duzgunler_barkod_login" not in flask_app.view_functions:
             panel_mod.init_barkod_panel(flask_app)
             print(f"[DZG-BARKOD] init_barkod_panel baglandi (prefix={bp.url_prefix})")
-    elif not already_registered:
+    elif bp.name not in flask_app.blueprints:
         flask_app.register_blueprint(bp)
         print(f"[DZG-BARKOD] blueprint kaydedildi (name={bp.name}, prefix={bp.url_prefix})")
+
+    if queue_mod and hasattr(queue_mod, "register_barkod_queue_routes"):
+        try:
+            if bp.name not in flask_app.blueprints:
+                queue_mod.register_barkod_queue_routes(bp, panel_mod.get_pg_conn, panel_mod._ensure_schema)
+        except AssertionError:
+            pass
+
+        queue_rule = f"{(bp.url_prefix or '/duzgunler/barkod').rstrip('/')}/api/logo-queue"
+        if "dzg_barkod_api_logo_queue" not in flask_app.view_functions:
+            def _dzg_api_logo_queue():
+                if hasattr(panel_mod, "_ensure_schema"):
+                    try:
+                        panel_mod._ensure_schema()
+                    except Exception:
+                        pass
+                conn = panel_mod.get_pg_conn()
+                cur = conn.cursor()
+                try:
+                    cur.execute("SELECT * FROM b2b_logo_kuyrugu ORDER BY id DESC LIMIT 100")
+                    rows = [dict(r) for r in cur.fetchall()]
+                    return jsonify({"ok": True, "items": rows})
+                finally:
+                    cur.close()
+                    conn.close()
+
+            flask_app.add_url_rule(
+                queue_rule,
+                endpoint="dzg_barkod_api_logo_queue",
+                view_func=_dzg_api_logo_queue,
+                methods=["GET"],
+            )
 
 
 def init_duzgunler_app(flask_app):
