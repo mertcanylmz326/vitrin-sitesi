@@ -1089,6 +1089,8 @@ def panel_home():
     template = r"""
     <!doctype html><html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
     <title>Düzgünler STOK — Barkod & Stok Yönetimi</title>
+    <script src="https://cdn.jsdelivr.net/npm/jsbarcode@3.11.6/dist/JsBarcode.all.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js"></script>
     <style>
       :root{--bg:#f8fafc;--side:#0f172a;--pri:#1d4ed8;--border:#e2e8f0;--text:#0f172a;--muted:#64748b}
       *{box-sizing:border-box}
@@ -1126,8 +1128,7 @@ def panel_home():
       .modal-backdrop.open{display:flex}
       .modal{background:#fff;border-radius:14px;padding:20px;width:100%;max-width:680px;max-height:90vh;overflow:auto}
       .col-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:10px 0 18px}
-      .label-preview{border:1px solid #cbd5e1;border-radius:10px;padding:14px;text-align:center;background:#fff;width:100%;max-width:240px;margin:0 auto}
-      .bars{height:48px;background:repeating-linear-gradient(90deg,#0f172a 0 2px,#fff 2px 4px,#0f172a 4px 7px,#fff 7px 8px);margin:8px 0}
+      .label-preview{border:1px solid #cbd5e1;border-radius:10px;padding:14px;text-align:center;background:#fff;width:100%;max-width:260px;margin:0 auto}
       @media (min-width:981px){
         body.side-open aside{transform:translateX(0)}
         body.side-open main{margin-left:250px}
@@ -1341,7 +1342,7 @@ def panel_home():
               </select>
             </div>
             <div class="filters">
-              <select id="genStd">
+              <select id="genStd" onchange="renderLabels()">
                 <option value="CODE128">Code 128 (Dahili / Genel)</option>
                 <option value="EAN13">EAN-13</option>
               </select>
@@ -1701,7 +1702,7 @@ def panel_home():
       <div class="modal-backdrop" id="camModal">
         <div class="modal" style="max-width:460px">
           <div class="top-bar"><h3 style="margin:0">Arka Kamera Barkod Okuyucu</h3><button class="btn" type="button" onclick="closeCam()">Kapat</button></div>
-          <video id="camVideo" autoplay playsinline style="width:100%;border-radius:10px;background:#000"></video>
+          <video id="camVideo" autoplay playsinline muted style="width:100%;border-radius:10px;background:#000"></video>
           <div id="camStatus" style="font-size:12px;color:var(--muted);margin-top:8px">Kamera başlatılıyor...</div>
         </div>
       </div>
@@ -1713,7 +1714,7 @@ def panel_home():
       let expFormat = "xlsx";
       let cart = [];
       let payType = "Nakit";
-      let camStream = null, camTimer = null, camTargetId = null;
+      let camStream = null, camTimer = null, camTargetId = null, zxingReader = null;
 
       function fmtTry(v){ return Number(v || 0).toFixed(2).replace('.', ','); }
 
@@ -1813,18 +1814,47 @@ def panel_home():
         const opt = sel?.selectedOptions?.[0];
         const name = opt?.dataset?.name || 'Ürün';
         const price = opt?.dataset?.price || '0.00';
-        const code = document.getElementById('genCode').value || 'SP-000000';
+        const code = (document.getElementById('genCode').value || 'SP-000000').trim();
+        const std = (document.getElementById('genStd')?.value || 'CODE128').toUpperCase();
         const count = Math.min(48, Math.max(1, Number(document.getElementById('genCount').value || 1)));
         const showName = document.getElementById('chkShowName').checked;
         const showPrice = document.getElementById('chkShowPrice').checked;
+        const fmt = std === 'EAN13' ? 'EAN13' : 'CODE128';
         const cardHtml = `<div class="label-preview">
           ${showName ? `<div style="font-weight:700;font-size:13px">${name}</div>` : ''}
-          <div class="bars"></div>
-          <div style="font-size:11px;letter-spacing:1px">${code}</div>
-          ${showPrice ? `<div style="font-weight:800;margin-top:4px">${price} ₺</div>` : ''}
+          <svg class="bc-svg" style="max-width:100%;height:auto;margin:6px auto;display:block"></svg>
+          ${showPrice ? `<div style="font-weight:800;margin-top:2px">${price} ₺</div>` : ''}
         </div>`;
         live.innerHTML = cardHtml;
         grid.innerHTML = cardHtml.repeat(count);
+
+        if(typeof JsBarcode !== 'undefined'){
+          document.querySelectorAll('.bc-svg').forEach(svg => {
+            try {
+              JsBarcode(svg, code, {
+                format: fmt,
+                lineColor: '#000000',
+                width: 2,
+                height: 48,
+                displayValue: true,
+                fontSize: 12,
+                margin: 4
+              });
+            } catch (_) {
+              try {
+                JsBarcode(svg, code, {
+                  format: 'CODE128',
+                  lineColor: '#000000',
+                  width: 2,
+                  height: 48,
+                  displayValue: true,
+                  fontSize: 12,
+                  margin: 4
+                });
+              } catch (__){}
+            }
+          });
+        }
       };
 
       window.submitMove = async function(yon){
@@ -1913,33 +1943,54 @@ def panel_home():
         const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'islem_gecmisi.csv'; a.click();
       };
 
+      function handleScannedCode(rawCode){
+        const val = (rawCode || '').trim();
+        if(!val) return;
+        const inp = document.getElementById(camTargetId);
+        if(inp) inp.value = val;
+        window.closeCam();
+        if(camTargetId === 'scanInput' && typeof window.doLookup === 'function') window.doLookup();
+        else if(camTargetId === 'saleInput' && typeof window.addSaleItem === 'function') window.addSaleItem();
+      }
+
       window.openCam = async function(targetId){
         camTargetId = targetId;
         document.getElementById('camModal').classList.add('open');
         const video = document.getElementById('camVideo');
+        const status = document.getElementById('camStatus');
         try{
-          camStream = await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'}}});
+          camStream = await navigator.mediaDevices.getUserMedia({
+            video:{facingMode:{ideal:'environment'}, width:{ideal:1280}, height:{ideal:720}}
+          });
           video.srcObject = camStream;
+          await video.play();
+
           const hasDetector = 'BarcodeDetector' in window;
-          const detector = hasDetector ? new BarcodeDetector({formats:['code_128','ean_13','ean_8','qr_code','code_39']}) : null;
-          document.getElementById('camStatus').textContent = hasDetector ? 'Arka kamera aktif, barkod aranıyor...' : 'Kamera açık; tarayıcı BarcodeDetector desteklemiyorsa manuel okutun.';
-          if(detector){
+          if(hasDetector){
+            const detector = new BarcodeDetector({formats:['code_128','ean_13','ean_8','qr_code','code_39','upc_a','upc_e']});
+            status.textContent = 'Arka kamera aktif (BarcodeDetector), barkod aranıyor...';
             camTimer = setInterval(async()=>{
               try{
                 const codes = await detector.detect(video);
-                if(codes.length){
-                  document.getElementById(camTargetId).value = codes[0].rawValue;
-                  window.closeCam();
-                }
+                if(codes.length && codes[0].rawValue) handleScannedCode(codes[0].rawValue);
               }catch(_){}
-            }, 350);
+            }, 250);
+          } else if(typeof ZXing !== 'undefined'){
+            status.textContent = 'Arka kamera aktif (ZXing), barkod aranıyor...';
+            zxingReader = new ZXing.BrowserMultiFormatReader();
+            zxingReader.decodeFromVideoElementContinuously(video, (result)=>{
+              if(result && result.getText()) handleScannedCode(result.getText());
+            });
+          } else {
+            status.textContent = 'Barkod motoru yüklenemedi, manuel okutun.';
           }
         }catch(e){
-          document.getElementById('camStatus').textContent = 'Kamera açılamadı: ' + e.message;
+          status.textContent = 'Kamera açılamadı: ' + e.message;
         }
       };
       window.closeCam = function(){
         if(camTimer) clearInterval(camTimer);
+        if(zxingReader){ try{ zxingReader.reset(); }catch(_){} zxingReader = null; }
         if(camStream) camStream.getTracks().forEach(t=>t.stop());
         camStream = null; camTimer = null;
         document.getElementById('camModal').classList.remove('open');
