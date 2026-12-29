@@ -629,7 +629,11 @@ def sale_receipt(fis_id):
 @barkod_panel_bp.route("/api/sayim/baslat", methods=["POST"])
 @panel_login_required
 def api_sayim_baslat():
-    _ensure_schema()
+    try:
+        _ensure_schema()
+    except Exception as e:
+        return jsonify({"ok": False, "mesaj": f"Şema hatası: {e}"}), 500
+
     data = request.get_json(silent=True) or {}
     aciklama = (data.get("aciklama") or "").strip()
     sayim_no = f"SYM-{datetime.now().strftime('%y%m%d')}-{''.join(random.choices('ABCDEFGHJKLMNPQRSTUVWXYZ23456789', k=5))}"
@@ -647,6 +651,9 @@ def api_sayim_baslat():
         sid = cur.fetchone()["id"]
         conn.commit()
         return jsonify({"ok": True, "id": sid, "sayim_no": sayim_no})
+    except Exception as e:
+        conn.rollback()
+        return jsonify({"ok": False, "mesaj": str(e)}), 500
     finally:
         cur.close()
         conn.close()
@@ -683,6 +690,9 @@ def api_sayim_okut(sid):
         )
         conn.commit()
         return jsonify({"ok": True})
+    except Exception as e:
+        conn.rollback()
+        return jsonify({"ok": False, "mesaj": str(e)}), 500
     finally:
         cur.close()
         conn.close()
@@ -706,6 +716,9 @@ def api_sayim_kalem(sid, kid):
             )
         conn.commit()
         return jsonify({"ok": True})
+    except Exception as e:
+        conn.rollback()
+        return jsonify({"ok": False, "mesaj": str(e)}), 500
     finally:
         cur.close()
         conn.close()
@@ -1045,6 +1058,7 @@ def panel_home():
             FROM b2b_stok_hareketleri h
             LEFT JOIN b2b_urunler u ON u.id = h.urun_id
             WHERE h.hareket_tipi NOT LIKE 'LOGO%%'
+              AND h.hareket_tipi NOT LIKE 'SHEETS%%'
             ORDER BY h.id DESC LIMIT 100
             """
         )
@@ -1862,7 +1876,12 @@ def panel_home():
         const miktar = Number(document.getElementById('mvQty').value || 1);
         const aciklama = document.getElementById('mvNote').value.trim();
         const r = await fetch(`${PREFIX}/api/stok-hareket`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({yon,kod,miktar,aciklama})});
-        const d = await r.json();
+        const text = await r.text();
+        let d = null;
+        try { d = JSON.parse(text); } catch(_) {
+          document.getElementById('mvMsg').textContent = `Sunucu hatası (${r.status})`;
+          return;
+        }
         document.getElementById('mvMsg').textContent = d.ok ? `Tamamlandı (${d.islem_no}): ${d.urun_adi} — ${d.onceki_stok} → ${d.sonraki_stok}` : d.mesaj;
         if(d.ok) setTimeout(()=>location.reload(), 600);
       };
@@ -1898,27 +1917,44 @@ def panel_home():
       window.completeSale = async function(){
         if(!cart.length) return alert('Sepet boş.');
         const r = await fetch(`${PREFIX}/api/satis-tamamla`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({odeme_turu:payType, notlar:document.getElementById('saleNote').value, kalemler:cart})});
-        const d = await r.json();
+        const text = await r.text();
+        let d = null;
+        try { d = JSON.parse(text); } catch(_) { return alert(`Sunucu hatası (${r.status}): ` + text.slice(0,200)); }
         if(!d.ok) return alert(d.mesaj);
         window.location.href = `${PREFIX}/sales/${d.fis_id}/receipt`;
       };
 
       window.startCount = async function(){
-        const r = await fetch(`${PREFIX}/api/sayim/baslat`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({aciklama:document.getElementById('cntDesc').value})});
-        const d = await r.json();
-        if(d.ok) window.location.href = `${PREFIX}?tab=counts&sayim_id=${d.id}`;
+        const r = await fetch(`${PREFIX}/api/sayim/baslat`, {
+          method:'POST',
+          headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({aciklama:document.getElementById('cntDesc').value})
+        });
+        const text = await r.text();
+        let d = null;
+        try { d = JSON.parse(text); } catch(_) {
+          return alert(`Sunucu hatası (${r.status}): ` + text.slice(0,200));
+        }
+        if(!r.ok || !d.ok) return alert(d.mesaj || 'Sayım başlatılamadı.');
+        window.location.href = `${PREFIX}?tab=counts&sayim_id=${d.id}`;
       };
       window.addCountItem = async function(sid){
         const kod = document.getElementById('cntInput').value.trim(); if(!kod) return;
         const r = await fetch(`${PREFIX}/api/sayim/${sid}/okut`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({kod,adet:1})});
-        const d = await r.json(); if(!d.ok) return alert(d.mesaj);
+        const text = await r.text();
+        let d = null;
+        try { d = JSON.parse(text); } catch(_) { return alert(`Sunucu hatası (${r.status}): ` + text.slice(0,200)); }
+        if(!d.ok) return alert(d.mesaj);
         location.reload();
       };
       window.updateCountQty = async function(sid,kid,val){ await fetch(`${PREFIX}/api/sayim/${sid}/kalem/${kid}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sayilan_stok:Number(val)})}); location.reload(); };
       window.deleteCountItem = async function(sid,kid){ await fetch(`${PREFIX}/api/sayim/${sid}/kalem/${kid}`,{method:'DELETE'}); location.reload(); };
       window.finishCount = async function(sid){
         const r = await fetch(`${PREFIX}/api/sayim/${sid}/tamamla`, {method:'POST'});
-        const d = await r.json(); if(!d.ok) return alert(d.mesaj);
+        const text = await r.text();
+        let d = null;
+        try { d = JSON.parse(text); } catch(_) { return alert(`Sunucu hatası (${r.status}): ` + text.slice(0,200)); }
+        if(!d.ok) return alert(d.mesaj);
         alert(`Sayım tamamlandı. Fark sayısı: ${d.fark_sayisi}`);
         window.location.href = `${PREFIX}?tab=counts`;
       };
