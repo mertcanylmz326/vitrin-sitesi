@@ -1,84 +1,32 @@
+import csv
+import io
 import json
-import logging
 import os
 import random
-import re
-import threading
-import time
-import uuid
-from collections import deque
-from decimal import Decimal
-from io import BytesIO
+import xml.etree.ElementTree as ET
+from datetime import datetime
+from functools import wraps
 from urllib.parse import urlparse
 
-import requests
-from flask import Blueprint, jsonify, render_template_string, request
-from PIL import Image, ImageFilter
-
-from .barkod_auth import (
-    barkod_auth_required,
-    get_panel_settings,
-    register_barkod_auth_routes,
-    update_panel_password_in_db,
+import psycopg2
+from psycopg2.extras import RealDictCursor
+from flask import (
+    Blueprint,
+    Response,
+    jsonify,
+    redirect,
+    render_template_string,
+    request,
+    session,
+    url_for,
 )
+from werkzeug.security import check_password_hash, generate_password_hash
 
-try:
-    import psycopg2
-    import psycopg2.extras
-    HAS_PG = True
-except Exception:
-    HAS_PG = False
-
-LOGO_API_URL = os.environ.get("LOGO_API_URL", "").strip().rstrip("/")
-LOGO_API_KEY = os.environ.get("LOGO_API_KEY", "").strip()
-LOGO_AGENT_KEY = os.environ.get("LOGO_AGENT_KEY", "").strip()
-SYNC_TO_SUPABASE_LOGO_QUEUE = os.environ.get("SYNC_TO_SUPABASE_LOGO_QUEUE", "1").strip() != "0"
-
-SUPABASE_DB_URL = (
-    os.environ.get("DATABASE_URL")
-    or os.environ.get("SUPABASE_DB_URL")
-    or ""
-).strip()
-
-STORAGE_BUCKET = os.environ.get("SUPABASE_STORAGE_BUCKET", "urun-gorselleri").strip() or "urun-gorselleri"
-
-
-def _infer_supabase_url_from_db(db_url):
-    env_url = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
-    if env_url:
-        return env_url
-    try:
-        parsed = urlparse(db_url)
-        user = parsed.username or ""
-        if user.startswith("postgres."):
-            ref = user.split(".", 1)[1].strip()
-            if ref:
-                return f"https://{ref}.supabase.co"
-    except Exception:
-        pass
-    return ""
-
-
-SUPABASE_URL = (
-    os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
-    or _infer_supabase_url_from_db(SUPABASE_DB_URL)
+from duzgunler.barkod.barkod_queue_ext import (
+    create_logo_queue_blueprint,
+    fetch_logo_queue,
+    transfer_logo_queue_ids,
 )
-SUPABASE_SERVICE_ROLE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "").strip()
-SUPABASE_STORAGE_KEY = (
-    SUPABASE_SERVICE_ROLE_KEY
-    or os.environ.get("SUPABASE_STORAGE_KEY", "").strip()
-    or os.environ.get("SUPABASE_ANON_KEY", "").strip()
-)
-
-QUEUE_LOCK = threading.Lock()
-MEM_QUEUE = []
-
-sync_logger = logging.getLogger("duzgunler.barkod.sync")
-if not sync_logger.handlers:
-    sync_logger.setLevel(logging.INFO)
-    _sh = logging.StreamHandler()
-    _sh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
-    sync_logger.addHandler(_sh)
 
 barkod_panel_bp = Blueprint(
     "duzgunler_barkod_panel",
@@ -86,870 +34,1832 @@ barkod_panel_bp = Blueprint(
     url_prefix="/duzgunler/barkod",
 )
 
-
-def clean_code(val):
-    return str(val or "").strip()
+PANEL_PREFIX = "/duzgunler/barkod"
 
 
-def normalize_tr_status(val):
-    return str(val or "").strip().replace("İ", "i").replace("I", "ı").lower()
-
-
-def normalize_payload_code(payload):
-    p = dict(payload or {})
-    code = clean_code(p.get("stok_kodu") or p.get("barcode") or p.get("newBarcode"))
-    if code:
-        p["stok_kodu"] = code
-        p["barcode"] = code
-    if p.get("targetBarcode"):
-        p["targetBarcode"] = clean_code(p.get("targetBarcode"))
-    if p.get("newBarcode"):
-        p["newBarcode"] = clean_code(p.get("newBarcode"))
-    return p
-
-
-def enqueue_payload(payload):
-    with QUEUE_LOCK:
-        MEM_QUEUE.append({
-            "queued_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "payload": normalize_payload_code(payload),
-        })
-        return len(MEM_QUEUE)
-
-
-def num_val(v):
-    if isinstance(v, Decimal):
-        return float(v)
-    try:
-        return float(v)
-    except Exception:
-        return 0.0
+def _normalize_db_url(url: str) -> str:
+    url = (url or "").strip()
+    if url.startswith("postgres://"):
+        return "postgresql://" + url[len("postgres://"):]
+    return url
 
 
 def get_pg_conn():
-    if not HAS_PG:
-        raise RuntimeError("psycopg2-binary kurulu değil")
-    if not SUPABASE_DB_URL:
-        raise RuntimeError("DATABASE_URL tanımlı değil")
-    return psycopg2.connect(SUPABASE_DB_URL, connect_timeout=10)
+    db_url = _normalize_db_url(os.environ.get("DATABASE_URL", ""))
+    if not db_url:
+        raise RuntimeError("DATABASE_URL tanımlı değil.")
+    host = urlparse(db_url).hostname or ""
+    sslmode = "require" if ("supabase" in host or "pooler" in host) else "prefer"
+    return psycopg2.connect(db_url, cursor_factory=RealDictCursor, sslmode=sslmode, connect_timeout=10)
 
 
-def _color_dist(c1, c2):
-    return ((c1[0] - c2[0]) ** 2 + (c1[1] - c2[1]) ** 2 + (c1[2] - c2[2]) ** 2) ** 0.5
+def _ensure_schema():
+    conn = get_pg_conn()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS b2b_barkod_ayarlar (
+                id INTEGER PRIMARY KEY DEFAULT 1,
+                isletme_adi VARCHAR(200) DEFAULT 'Düzgünler Elektrik Depo & Mağaza',
+                telefon VARCHAR(60) DEFAULT '+90 (216) 000 00 00',
+                adres TEXT DEFAULT 'Çekmeköy / İstanbul',
+                varsayilan_standart VARCHAR(50) DEFAULT 'CODE128',
+                varsayilan_etiket_boyutu VARCHAR(40) DEFAULT '50x30',
+                fis_alt_bilgisi TEXT DEFAULT 'Mali değeri yoktur. Bilgi amaçlı fiştir.',
+                demo_fis_etiketi BOOLEAN DEFAULT TRUE,
+                ses_uyari BOOLEAN DEFAULT TRUE,
+                titresim_uyari BOOLEAN DEFAULT TRUE,
+                otomatik_odak BOOLEAN DEFAULT TRUE,
+                panel_sifre_hash TEXT,
+                guncelleme_tarihi TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+        )
+        cur.execute(
+            """
+            INSERT INTO b2b_barkod_ayarlar (id, panel_sifre_hash)
+            VALUES (1, %s)
+            ON CONFLICT (id) DO NOTHING
+            """,
+            (generate_password_hash("1234"),),
+        )
+
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS b2b_barkod_okutmalar (
+                id SERIAL PRIMARY KEY,
+                barkod VARCHAR(120) NOT NULL,
+                urun_id INTEGER REFERENCES b2b_urunler(id) ON DELETE SET NULL,
+                stok_kodu VARCHAR(80),
+                urun_adi VARCHAR(255),
+                bulundu BOOLEAN DEFAULT TRUE,
+                kullanici VARCHAR(120) DEFAULT 'Yönetici',
+                tarih TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+        )
+
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS b2b_satis_fisleri (
+                id SERIAL PRIMARY KEY,
+                fis_no VARCHAR(60) UNIQUE NOT NULL,
+                odeme_turu VARCHAR(40) DEFAULT 'Nakit',
+                notlar TEXT,
+                kasiyer VARCHAR(120) DEFAULT 'Yönetici',
+                kalem_sayisi INTEGER DEFAULT 0,
+                toplam_miktar INTEGER DEFAULT 0,
+                genel_toplam NUMERIC(12,2) DEFAULT 0,
+                kalemler_json TEXT NOT NULL,
+                olusturma_tarihi TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+        )
+
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS b2b_sayim_oturumlari (
+                id SERIAL PRIMARY KEY,
+                sayim_no VARCHAR(60) UNIQUE NOT NULL,
+                aciklama TEXT,
+                durum VARCHAR(40) DEFAULT 'devam_ediyor',
+                baslatan VARCHAR(120) DEFAULT 'Yönetici',
+                onaylayan VARCHAR(120),
+                olusturma_tarihi TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                tamamlanma_tarihi TIMESTAMP
+            );
+            """
+        )
+
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS b2b_sayim_kalemleri (
+                id SERIAL PRIMARY KEY,
+                oturum_id INTEGER REFERENCES b2b_sayim_oturumlari(id) ON DELETE CASCADE,
+                urun_id INTEGER REFERENCES b2b_urunler(id) ON DELETE CASCADE,
+                barkod VARCHAR(120) NOT NULL,
+                sistem_stok INTEGER DEFAULT 0,
+                sayilan_stok INTEGER DEFAULT 0,
+                guncelleme_tarihi TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(oturum_id, urun_id)
+            );
+            """
+        )
+
+        cur.execute("ALTER TABLE b2b_urunler ADD COLUMN IF NOT EXISTS alis_fiyati NUMERIC(12,2) DEFAULT 0;")
+        cur.execute("ALTER TABLE b2b_urunler ADD COLUMN IF NOT EXISTS min_stok INTEGER DEFAULT 10;")
+        cur.execute("ALTER TABLE b2b_urunler ADD COLUMN IF NOT EXISTS aktif BOOLEAN DEFAULT TRUE;")
+        cur.execute("ALTER TABLE b2b_stok_hareketleri ADD COLUMN IF NOT EXISTS islem_no VARCHAR(60);")
+        cur.execute("ALTER TABLE b2b_stok_hareketleri ADD COLUMN IF NOT EXISTS barkod VARCHAR(120);")
+        cur.execute("ALTER TABLE b2b_stok_hareketleri ADD COLUMN IF NOT EXISTS onceki_stok INTEGER DEFAULT 0;")
+        cur.execute("ALTER TABLE b2b_stok_hareketleri ADD COLUMN IF NOT EXISTS sonraki_stok INTEGER DEFAULT 0;")
+        cur.execute("ALTER TABLE b2b_stok_hareketleri ADD COLUMN IF NOT EXISTS kullanici VARCHAR(120) DEFAULT 'Yönetici';")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cur.close()
+        conn.close()
 
 
-def remove_bg_pillow_floodfill(image_bytes, tolerance=38.0, feather_radius=0.8, crop_padding=16, max_size=1600):
-    img = Image.open(BytesIO(image_bytes)).convert("RGBA")
-    img.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
-    w, h = img.size
-    if w < 2 or h < 2:
-        out = BytesIO()
-        img.save(out, format="PNG", optimize=True)
-        return out.getvalue()
-    px = img.load()
-    corners = [px[0, 0][:3], px[w - 1, 0][:3], px[0, h - 1][:3], px[w - 1, h - 1][:3]]
-    bg = (sum(c[0] for c in corners) // 4, sum(c[1] for c in corners) // 4, sum(c[2] for c in corners) // 4)
-    visited = bytearray(w * h)
-    q = deque()
-    for x in range(w):
-        q.append((x, 0))
-        q.append((x, h - 1))
-    for y in range(h):
-        q.append((0, y))
-        q.append((w - 1, y))
-    while q:
-        x, y = q.popleft()
-        if x < 0 or x >= w or y < 0 or y >= h:
-            continue
-        idx = y * w + x
-        if visited[idx]:
-            continue
-        visited[idx] = 1
-        r, g, b, a = px[x, y]
-        dist = _color_dist((r, g, b), bg)
-        if dist <= tolerance:
-            px[x, y] = (r, g, b, 0)
-            q.extend([(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)])
-        elif dist <= tolerance * 1.35:
-            alpha = int(max(0, min(255, ((dist - tolerance) / (tolerance * 0.35)) * 255)))
-            px[x, y] = (r, g, b, min(a, alpha))
-    if feather_radius > 0:
-        img.putalpha(img.split()[3].filter(ImageFilter.GaussianBlur(radius=feather_radius)))
-    bbox = img.getbbox()
-    if bbox:
-        img = img.crop((max(0, bbox[0] - crop_padding), max(0, bbox[1] - crop_padding), min(w, bbox[2] + crop_padding), min(h, bbox[3] + crop_padding)))
-    out = BytesIO()
-    img.save(out, format="PNG", optimize=True)
-    return out.getvalue()
-
-
-def upload_product_image_to_supabase(image_bytes, stok_kodu, remove_bg=False, tolerance=38.0):
-    if not SUPABASE_URL or not SUPABASE_STORAGE_KEY:
-        raise RuntimeError("SUPABASE_URL veya STORAGE key tanımlı değil")
-    if remove_bg:
-        png_bytes = remove_bg_pillow_floodfill(image_bytes, tolerance=tolerance)
-    else:
-        img = Image.open(BytesIO(image_bytes)).convert("RGBA")
-        img.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
-        out = BytesIO()
-        img.save(out, format="PNG", optimize=True)
-        png_bytes = out.getvalue()
-    safe_sku = re.sub(r"[^A-Za-z0-9_-]+", "_", clean_code(stok_kodu) or "urun")
-    object_path = f"{safe_sku}_{uuid.uuid4().hex[:8]}.png"
-    upload_url = f"{SUPABASE_URL}/storage/v1/object/{STORAGE_BUCKET}/{object_path}"
-    headers = {
-        "Authorization": f"Bearer {SUPABASE_STORAGE_KEY}",
-        "apikey": SUPABASE_STORAGE_KEY,
-        "Content-Type": "image/png",
-        "x-upsert": "true",
-    }
-    resp = requests.post(upload_url, data=png_bytes, headers=headers, timeout=30)
-    if resp.status_code in (400, 405):
-        resp = requests.put(upload_url, data=png_bytes, headers=headers, timeout=30)
-    if not resp.ok:
-        raise RuntimeError(f"Storage HTTP {resp.status_code}: {(resp.text or '')[:300]}")
-    return f"{SUPABASE_URL}/storage/v1/object/public/{STORAGE_BUCKET}/{object_path}"
-
-
-def _ensure_schema(cur):
-    cur.execute("ALTER TABLE b2b_urunler ADD COLUMN IF NOT EXISTS gorsel_url TEXT;")
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS b2b_depolar (
-            id SERIAL PRIMARY KEY, kod VARCHAR(40) UNIQUE NOT NULL, ad VARCHAR(150) NOT NULL,
-            aktif BOOLEAN DEFAULT TRUE, olusturma_tarihi TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        );
-    """)
-    cur.execute("""
-        INSERT INTO b2b_depolar (kod, ad, aktif)
-        VALUES ('MERKEZ', 'Merkez Depo', TRUE), ('SAHA-ARAC', 'Saha / Plasiyer Araç Deposu', TRUE)
-        ON CONFLICT (kod) DO NOTHING;
-    """)
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS b2b_depo_stoklari (
-            id SERIAL PRIMARY KEY,
-            depo_id INTEGER NOT NULL REFERENCES b2b_depolar(id) ON DELETE CASCADE,
-            urun_id INTEGER NOT NULL REFERENCES b2b_urunler(id) ON DELETE CASCADE,
-            miktar INTEGER NOT NULL DEFAULT 0, guncelleme_tarihi TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            UNIQUE (depo_id, urun_id)
-        );
-    """)
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS b2b_stok_hareketleri (
-            id SERIAL PRIMARY KEY,
-            urun_id INTEGER REFERENCES b2b_urunler(id) ON DELETE CASCADE,
-            depo_id INTEGER REFERENCES b2b_depolar(id) ON DELETE SET NULL,
-            hareket_tipi VARCHAR(40) NOT NULL, miktar INTEGER NOT NULL,
-            birim_fiyat NUMERIC(12,2) DEFAULT 0, referans_no VARCHAR(80), aciklama TEXT,
-            olusturma_tarihi TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        );
-    """)
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS b2b_logo_kuyrugu (
-            id SERIAL PRIMARY KEY, kaynak_tablo VARCHAR(60) NOT NULL, kaynak_id VARCHAR(80) NOT NULL,
-            islem_tipi VARCHAR(50) NOT NULL, payload_json TEXT NOT NULL, durum VARCHAR(30) DEFAULT 'bekliyor',
-            hata_mesaji TEXT, deneme_sayisi INTEGER DEFAULT 0,
-            olusturma_tarihi TIMESTAMP DEFAULT CURRENT_TIMESTAMP, aktarim_tarihi TIMESTAMP
-        );
-    """)
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS b2c_satislar (
-            id SERIAL PRIMARY KEY, fis_no VARCHAR(60) UNIQUE NOT NULL, depo_kod VARCHAR(40) DEFAULT 'MERKEZ',
-            odeme_yontemi VARCHAR(40) DEFAULT 'Nakit', musteri_notu VARCHAR(200),
-            toplam_tutar NUMERIC(12,2) NOT NULL DEFAULT 0, kalem_json TEXT NOT NULL,
-            olusturma_tarihi TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        );
-    """)
-
-
-def _resolve_depo_id(cur, depo_kod="MERKEZ"):
-    kod = str(depo_kod or "MERKEZ").strip().upper() or "MERKEZ"
-    cur.execute("SELECT id, kod FROM b2b_depolar WHERE UPPER(kod) = %s LIMIT 1", (kod,))
+def _get_ayarlar(cur):
+    cur.execute("SELECT * FROM b2b_barkod_ayarlar WHERE id = 1")
     row = cur.fetchone()
-    if row:
-        return int(row["id"]), str(row["kod"])
-    cur.execute("SELECT id, kod FROM b2b_depolar WHERE kod = 'MERKEZ' LIMIT 1")
-    fb = cur.fetchone()
-    return (int(fb["id"]), str(fb["kod"])) if fb else (None, "MERKEZ")
+    if not row:
+        return {
+            "isletme_adi": "Düzgünler Elektrik Depo & Mağaza",
+            "telefon": "+90 (216) 000 00 00",
+            "adres": "Çekmeköy / İstanbul",
+            "varsayilan_standart": "CODE128",
+            "varsayilan_etiket_boyutu": "50x30",
+            "fis_alt_bilgisi": "Mali değeri yoktur. Bilgi amaçlı fiştir.",
+            "demo_fis_etiketi": True,
+            "ses_uyari": True,
+            "titresim_uyari": True,
+            "otomatik_odak": True,
+        }
+    return dict(row)
 
 
-def _adjust_depo_stock(cur, depo_id, urun_id, delta):
-    if not depo_id or not urun_id:
-        return
-    cur.execute("""
-        INSERT INTO b2b_depo_stoklari (depo_id, urun_id, miktar)
-        VALUES (%s, %s, %s)
-        ON CONFLICT (depo_id, urun_id)
-        DO UPDATE SET miktar = b2b_depo_stoklari.miktar + EXCLUDED.miktar,
-                      guncelleme_tarihi = CURRENT_TIMESTAMP
-    """, (depo_id, urun_id, int(round(delta))))
+def _panel_auth_ok():
+    return bool(session.get("dzg_barkod_auth") or session.get("dzg_admin_auth") or session.get("dzg_role") == "plasiyer")
 
 
-def _write_move_and_queue(cur, urun_id, depo_id, hareket_tipi, miktar, birim_fiyat, ref_no, note, islem_tipi, payload_obj):
-    cur.execute("""
-        INSERT INTO b2b_stok_hareketleri (urun_id, depo_id, hareket_tipi, miktar, birim_fiyat, referans_no, aciklama)
-        VALUES (%s, %s, %s, %s, %s, %s, %s)
-    """, (urun_id, depo_id, hareket_tipi, int(round(miktar)), num_val(birim_fiyat), ref_no, note))
-    if SYNC_TO_SUPABASE_LOGO_QUEUE:
-        cur.execute("""
-            INSERT INTO b2b_logo_kuyrugu (kaynak_tablo, kaynak_id, islem_tipi, payload_json, durum)
-            VALUES ('b2b_stok_hareketleri', %s, %s, %s, 'bekliyor')
-        """, (ref_no, islem_tipi, json.dumps(payload_obj, ensure_ascii=False, default=str)))
+def panel_login_required(f):
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        if not _panel_auth_ok():
+            return redirect(f"{PANEL_PREFIX}/login")
+        return f(*args, **kwargs)
+    return decorated
 
 
-def fetch_items():
-    conn = get_pg_conn()
-    try:
-        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            _ensure_schema(cur)
-            cur.execute("""
-                SELECT id, stok_kodu, urun_adi, kategori, seri, liste_fiyati, stok_adedi, birim, aciklama, gorsel_url
-                FROM b2b_urunler ORDER BY id ASC
-            """)
-            return [
-                {
-                    "id": r["id"], "stok_kodu": clean_code(r["stok_kodu"]), "barcode": clean_code(r["stok_kodu"]),
-                    "name": str(r["urun_adi"] or "").strip(), "category": str(r["kategori"] or "Genel").strip(),
-                    "shelf": str(r["seri"] or "").strip(), "price": num_val(r["liste_fiyati"]),
-                    "stock": num_val(r["stok_adedi"]), "unit": str(r["birim"] or "Adet").strip(),
-                    "description": str(r["aciklama"] or "").strip(), "image_url": str(r["gorsel_url"] or "").strip(),
-                }
-                for r in cur.fetchall() if clean_code(r["stok_kodu"])
-            ]
-    finally:
-        conn.close()
+def _current_user():
+    return (
+        session.get("dzg_admin_name")
+        or session.get("dzg_ad_soyad")
+        or session.get("dzg_barkod_user")
+        or "Yönetici"
+    )
 
 
-def fetch_history(limit=200):
-    conn = get_pg_conn()
-    try:
-        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            _ensure_schema(cur)
-            cur.execute("""
-                SELECT h.id, h.hareket_tipi, h.miktar, h.birim_fiyat, h.referans_no, h.aciklama, h.olusturma_tarihi,
-                       u.stok_kodu, u.urun_adi, u.stok_adedi AS mevcut_stok, d.kod AS depo_kod
-                FROM b2b_stok_hareketleri h
-                LEFT JOIN b2b_urunler u ON u.id = h.urun_id
-                LEFT JOIN b2b_depolar d ON d.id = h.depo_id
-                ORDER BY h.id DESC LIMIT %s
-            """, (max(1, min(500, int(limit or 200))),))
-            rows = cur.fetchall()
-            out = []
-            for r in rows:
-                after = int(r["mevcut_stok"] or 0)
-                delta = int(r["miktar"] or 0)
-                out.append({
-                    "id": r["id"], "ref_no": r["referans_no"] or f"HRK-{r['id']}",
-                    "type": r["hareket_tipi"], "depo_kod": r["depo_kod"] or "MERKEZ",
-                    "stok_kodu": clean_code(r["stok_kodu"]), "urun_adi": r["urun_adi"] or "-",
-                    "delta": delta, "before_stock": after - delta, "after_stock": after,
-                    "note": r["aciklama"] or "", "tarih": str(r["olusturma_tarihi"] or "")[:19],
-                })
-            return out
-    finally:
-        conn.close()
+def _urun_bul(cur, kod: str):
+    kod = (kod or "").strip()
+    if not kod:
+        return None
+    cur.execute(
+        """
+        SELECT u.*, COALESCE(b.barkod, u.stok_kodu) AS barkod
+        FROM b2b_urunler u
+        LEFT JOIN b2b_barkodlar b ON b.urun_id = u.id
+        WHERE UPPER(COALESCE(b.barkod, '')) = UPPER(%s) OR UPPER(u.stok_kodu) = UPPER(%s)
+        ORDER BY CASE WHEN UPPER(COALESCE(b.barkod, '')) = UPPER(%s) THEN 0 ELSE 1 END
+        LIMIT 1
+        """,
+        (kod, kod, kod),
+    )
+    return cur.fetchone()
 
 
-def apply_batch_movement(mode, items, note="", depo_kod="MERKEZ", payment_method="Nakit", reason="Sevkiyat"):
-    if not items:
-        return {"ok": False, "error": "İşlem listesi boş"}
-    is_in = mode == "in"
-    prefix = "GIR" if is_in else ("SAT" if mode == "sale" else "CIK")
-    ref_no = f"{prefix}-{time.strftime('%y%m%d')}-{random.randint(1000, 9999)}"
-    conn = get_pg_conn()
-    try:
-        with conn:
-            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-                _ensure_schema(cur)
-                depo_id, resolved_depo = _resolve_depo_id(cur, depo_kod)
-                total_amount = 0.0
-                normalized = []
-                for it in items:
-                    code = clean_code(it.get("stok_kodu") or it.get("barcode"))
-                    qty = int(round(num_val(it.get("adet", 1))))
-                    if not code or qty <= 0:
-                        continue
-                    cur.execute("SELECT id, stok_kodu, urun_adi, stok_adedi, liste_fiyati FROM b2b_urunler WHERE LOWER(TRIM(stok_kodu))=LOWER(%s) FOR UPDATE", (code,))
-                    prod = cur.fetchone()
-                    if not prod:
-                        return {"ok": False, "error": f"Ürün bulunamadı: {code}"}
-                    prev_stock = int(prod["stok_adedi"] or 0)
-                    delta = qty if is_in else -qty
-                    new_stock = prev_stock + delta
-                    if new_stock < 0:
-                        return {"ok": False, "error": f"Yetersiz stok ({prod['stok_kodu']}): mevcut {prev_stock}"}
-                    price = num_val(it.get("birim_fiyat") if num_val(it.get("birim_fiyat")) > 0 else prod["liste_fiyati"])
-                    total_amount += round(price * qty, 2)
-                    cur.execute("UPDATE b2b_urunler SET stok_adedi=%s WHERE id=%s", (new_stock, prod["id"]))
-                    _adjust_depo_stock(cur, depo_id, prod["id"], delta)
-                    move_type = "MAL_KABUL" if is_in else ("B2C_SATIS" if mode == "sale" else "STOK_CIKIS")
-                    logo_type = "MAL_KABUL_FISI" if is_in else ("B2C_SATIS_FISI" if mode == "sale" else "STOK_CIKIS_FISI")
-                    desc = note or (f"B2C Satış ({payment_method})" if mode == "sale" else (reason if not is_in else "Stok Girişi"))
-                    _write_move_and_queue(cur, prod["id"], depo_id, move_type, delta, price, ref_no, desc, logo_type, {
-                        "ref_no": ref_no, "depo": resolved_depo, "stok_kodu": prod["stok_kodu"], "miktar": delta, "note": desc
-                    })
-                    normalized.append({"stok_kodu": prod["stok_kodu"], "urun_adi": prod["urun_adi"], "adet": qty, "birim_fiyat": price})
-                if not normalized:
-                    return {"ok": False, "error": "Geçerli kalem bulunamadı"}
-                if mode == "sale":
-                    cur.execute("""
-                        INSERT INTO b2c_satislar (fis_no, depo_kod, odeme_yontemi, musteri_notu, toplam_tutar, kalem_json)
-                        VALUES (%s, %s, %s, %s, %s, %s)
-                    """, (ref_no, resolved_depo, payment_method, note[:200], round(total_amount, 2), json.dumps(normalized, ensure_ascii=False)))
-                return {"ok": True, "ref_no": ref_no, "count": len(normalized), "total": round(total_amount, 2)}
-    finally:
-        conn.close()
+def _logo_kuyruga_ekle(cur, kaynak_tablo, kaynak_id, islem_tipi, payload):
+    cur.execute(
+        """
+        INSERT INTO b2b_logo_kuyrugu (kaynak_tablo, kaynak_id, islem_tipi, payload_json, durum)
+        VALUES (%s, %s, %s, %s, 'bekliyor')
+        """,
+        (kaynak_tablo, str(kaynak_id), islem_tipi, json.dumps(payload, ensure_ascii=False, default=str)),
+    )
 
 
-STOCKPRO_HTML = r"""<!DOCTYPE html>
-<html lang="tr">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>StockPro — Barkod &amp; Stok Yönetimi</title>
-<style>
-  :root {
-    --sidebar: #0b1324; --sidebar-active: #2563eb; --sidebar-text: #cbd5e1;
-    --bg: #f1f5f9; --card: #ffffff; --text: #0f172a; --muted: #64748b;
-    --border: #e2e8f0; --primary: #2563eb; --ok: #16a34a; --danger: #dc2626;
-  }
-  * { box-sizing: border-box; }
-  body { margin: 0; font-family: "Segoe UI", Arial, sans-serif; background: var(--bg); color: var(--text); display: flex; min-height: 100vh; }
-  .sidebar { width: 235px; background: var(--sidebar); color: var(--sidebar-text); display: flex; flex-direction: column; flex-shrink: 0; }
-  .brand { padding: 18px 18px 14px; border-bottom: 1px solid rgba(255,255,255,.08); }
-  .brand b { display: block; color: #fff; font-size: 16px; }
-  .brand small { color: #94a3b8; font-size: 11px; }
-  .nav { padding: 10px; display: flex; flex-direction: column; gap: 4px; flex: 1; }
-  .nav button { width: 100%; text-align: left; background: transparent; color: var(--sidebar-text); border: 0; padding: 11px 14px; border-radius: 10px; font-size: 13px; font-weight: 600; cursor: pointer; }
-  .nav button.active { background: var(--sidebar-active); color: #fff; }
-  .side-foot { padding: 12px 16px; border-top: 1px solid rgba(255,255,255,.08); font-size: 12px; display: flex; justify-content: space-between; align-items: center; }
-  .side-foot a { color: #94a3b8; text-decoration: none; }
-  .main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
-  .topbar { background: var(--card); border-bottom: 1px solid var(--border); padding: 14px 22px; display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
-  .topbar h1 { margin: 0; font-size: 19px; }
-  .nav-strip { padding: 10px 22px; background: #f8fafc; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
-  .content { padding: 20px 22px; max-width: 1380px; width: 100%; }
-  .section { display: none; }
-  .section.active { display: block; }
-  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 18px; margin-bottom: 16px; }
-  .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
-  .grid-2 { display: grid; grid-template-columns: 2fr 1fr; gap: 14px; }
-  @media (max-width: 900px) { .grid-3, .grid-2 { grid-template-columns: 1fr; } .sidebar { width: 190px; } }
-  .kpi-val { font-size: 26px; font-weight: 800; margin: 6px 0 2px; }
-  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
-  input, select { padding: 10px 12px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 13px; background: #fff; color: var(--text); }
-  .grow { flex: 1; min-width: 180px; }
-  .btn { border: 1px solid #cbd5e1; background: #fff; color: var(--text); padding: 9px 13px; border-radius: 8px; font-size: 13px; font-weight: 600; cursor: pointer; text-decoration: none; }
-  .btn.primary { background: var(--primary); color: #fff; border-color: var(--primary); }
-  .btn.ok { background: var(--ok); color: #fff; border-color: var(--ok); }
-  .btn.danger { background: var(--danger); color: #fff; border-color: var(--danger); }
-  .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; }
-  table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  th { background: #f8fafc; color: var(--muted); font-size: 11px; text-transform: uppercase; padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--border); }
-  td { padding: 10px 12px; border-bottom: 1px solid var(--border); }
-  .badge { padding: 3px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; background: #eff6ff; color: var(--primary); }
-  .badge.low { background: #fef2f2; color: var(--danger); }
-  .msg { font-size: 13px; padding: 10px 12px; border-radius: 8px; background: #f8fafc; border: 1px solid var(--border); margin-top: 8px; }
-  .barcode-box { border: 1px dashed #94a3b8; border-radius: 12px; padding: 24px; text-align: center; background: #f8fafc; }
-  @media print { .sidebar, .topbar, .nav-strip, .no-print { display: none !important; } body { background: #fff; } .card { border: 0; box-shadow: none; } }
-</style>
-</head>
-<body>
-  <aside class="sidebar">
-    <div class="brand"><b>StockPro</b><small id="sideBiz">Düzgünler Barkod</small></div>
-    <nav class="nav" id="sideNav">
-      <button class="active" data-sec="overview">Genel Bakış</button>
-      <button data-sec="products">Ürünler</button>
-      <button data-sec="scan">Barkod Okut</button>
-      <button data-sec="generator">Barkod Oluştur</button>
-      <button data-sec="stock-in">Stok Girişi</button>
-      <button data-sec="stock-out">Stok Çıkışı</button>
-      <button data-sec="pos">Barkodlu Satış</button>
-      <button data-sec="count">Barkodlu Sayım</button>
-      <button data-sec="history">İşlem Geçmişi</button>
-      <button data-sec="settings">Ayarlar</button>
-    </nav>
-    <div class="side-foot">
-      <span>Yetkili</span>
-      <a href="/duzgunler/barkod-cikis">Çıkış</a>
-    </div>
-  </aside>
-
-  <div class="main">
-    <header class="topbar">
-      <h1 id="pageTitle">Genel Bakış</h1>
-      <div class="row" style="margin:0;">
-        <select id="depoSelect"><option value="MERKEZ">MERKEZ</option><option value="SAHA-ARAC">SAHA-ARAC</option></select>
-        <button class="btn" onclick="window.print()">Yazdır</button>
-        <button class="btn primary" onclick="openTab('scan')">Hızlı Okut</button>
-      </div>
-    </header>
-    <div class="nav-strip">
-      <div class="row" style="margin:0;">
-        <button class="btn" onclick="history.back()">← Geri</button>
-        <button class="btn" onclick="history.forward()">İleri →</button>
-        <button class="btn" onclick="openTab('overview')">Ana Sayfa</button>
-      </div>
-      <div style="font-size:12px;color:var(--muted);">Kuyruk: <b id="qBadge">0</b></div>
-    </div>
-
-    <div class="content">
-      <section id="sec-overview" class="section active">
-        <div class="card">
-          <div class="row" style="justify-content:space-between;margin:0;">
-            <b>Kurumsal Raporlar</b>
-            <div class="row" style="margin:0;">
-              <button class="btn" onclick="exportProductsCsv()">Güncel Stok CSV</button>
-              <button class="btn" onclick="exportHistoryCsv()">Hareket CSV</button>
-              <button class="btn" onclick="window.print()">PDF / Yazdır</button>
-            </div>
-          </div>
-        </div>
-        <div class="grid-3">
-          <div class="card"><div>Toplam Ürün Çeşidi</div><div class="kpi-val" id="kTypes">0</div></div>
-          <div class="card"><div>Toplam Stok Adedi</div><div class="kpi-val" id="kStock">0</div></div>
-          <div class="card"><div>Kritik Stok Ürün</div><div class="kpi-val" id="kLow" style="color:var(--danger);">0</div></div>
-        </div>
-        <div class="card"><h3>Son İşlemler</h3><div class="table-wrap"><table><thead><tr><th>Fiş</th><th>Ürün</th><th>Tür</th><th>Miktar</th><th>Tarih</th></tr></thead><tbody id="ovHistory"></tbody></table></div></div>
-      </section>
-
-      <section id="sec-products" class="section">
-        <div class="card">
-          <div class="row">
-            <input id="prodSearch" class="grow" placeholder="Barkod, kod veya ürün adı ara..." oninput="renderProducts()">
-            <button class="btn" onclick="exportProductsCsv()">Dışa Aktar (CSV)</button>
-            <button class="btn primary" onclick="openTab('stock-in')">+ Stok Girişi</button>
-          </div>
-          <div class="table-wrap"><table><thead><tr><th>Barkod / Kod</th><th>Ürün</th><th>Kategori</th><th>Fiyat</th><th>Stok</th><th>Durum</th></tr></thead><tbody id="prodRows"></tbody></table></div>
-        </div>
-      </section>
-
-      <section id="sec-scan" class="section">
-        <div class="grid-2">
-          <div class="card">
-            <div class="row">
-              <input id="scanInput" class="grow" placeholder="Barkod okutun ve Enter'a basın..." onkeydown="if(event.key==='Enter')doScanLookup()">
-              <button class="btn primary" onclick="doScanLookup()">Okut / Sorgula</button>
-            </div>
-            <div id="scanResult" class="barcode-box">Barkod bekleniyor...</div>
-          </div>
-          <div class="card"><h3>Son Okutmalar</h3><div id="scanLog"></div></div>
-        </div>
-      </section>
-
-      <section id="sec-generator" class="section">
-        <div class="grid-2">
-          <div class="card">
-            <div class="row">
-              <select id="genProduct" class="grow" onchange="renderBarcodePreview()"></select>
-              <input id="genQty" type="number" value="6" min="1" max="100" style="width:90px;" onchange="renderBarcodePreview()">
-            </div>
-            <div class="row">
-              <button class="btn primary" onclick="window.print()">Tarayıcıdan Yazdır</button>
-              <button class="btn" onclick="downloadBarcodePng()">PNG İndir</button>
-            </div>
-          </div>
-          <div class="card"><h3>Canlı Etiket Ön İzleme</h3><div id="barcodePreview" class="barcode-box"></div></div>
-        </div>
-      </section>
-
-      <section id="sec-stock-in" class="section">
-        <div class="card">
-          <h3>Toplu Stok Girişi</h3>
-          <div class="row">
-            <input id="inCode" class="grow" placeholder="Barkod / Stok kodu">
-            <input id="inQty" type="number" value="1" min="1" style="width:95px;">
-            <button class="btn primary" onclick="addBatch('in')">Listeye Ekle</button>
-          </div>
-          <div class="table-wrap"><table><thead><tr><th>Kod</th><th>Ürün</th><th>Adet</th><th>Sil</th></tr></thead><tbody id="inRows"></tbody></table></div>
-          <div class="row" style="margin-top:12px;">
-            <input id="inNote" class="grow" placeholder="İrsaliye / açıklama">
-            <button class="btn ok" onclick="commitBatch('in')">Stok Girişini Tamamla</button>
-          </div>
-          <div id="inMsg" class="msg">Hazır.</div>
-        </div>
-      </section>
-
-      <section id="sec-stock-out" class="section">
-        <div class="card">
-          <h3>Toplu Stok Çıkışı</h3>
-          <div class="row">
-            <input id="outCode" class="grow" placeholder="Barkod / Stok kodu">
-            <input id="outQty" type="number" value="1" min="1" style="width:95px;">
-            <select id="outReason"><option>Sevkiyat</option><option>Hasarlı</option><option>Numune</option></select>
-            <button class="btn primary" onclick="addBatch('out')">Listeye Ekle</button>
-          </div>
-          <div class="table-wrap"><table><thead><tr><th>Kod</th><th>Ürün</th><th>Adet</th><th>Sil</th></tr></thead><tbody id="outRows"></tbody></table></div>
-          <div class="row" style="margin-top:12px;">
-            <input id="outNote" class="grow" placeholder="Açıklama">
-            <button class="btn danger" onclick="commitBatch('out')">Stok Çıkışını Onayla</button>
-          </div>
-          <div id="outMsg" class="msg">Hazır.</div>
-        </div>
-      </section>
-
-      <section id="sec-pos" class="section">
-        <div class="grid-2">
-          <div class="card">
-            <div class="row">
-              <input id="posCode" class="grow" placeholder="Barkod okutun...">
-              <input id="posQty" type="number" value="1" min="1" style="width:90px;">
-              <button class="btn primary" onclick="addBatch('sale')">Sepete Ekle</button>
-            </div>
-            <div class="table-wrap"><table><thead><tr><th>Kod</th><th>Ürün</th><th>Adet</th><th>Fiyat</th></tr></thead><tbody id="posRows"></tbody></table></div>
-          </div>
-          <div class="card">
-            <h3>Satış Özeti</h3>
-            <div class="kpi-val" id="posTotal">0,00 ₺</div>
-            <div class="row">
-              <select id="posPay" class="grow"><option>Nakit</option><option>Kredi Kartı</option><option>Havale/EFT</option></select>
-              <button class="btn ok" onclick="commitBatch('sale')">Satışı Tamamla</button>
-            </div>
-            <div id="posMsg" class="msg">Sepet boş.</div>
-          </div>
-        </div>
-      </section>
-
-      <section id="sec-count" class="section">
-        <div class="card">
-          <h3>Barkodlu Stok Sayımı</h3>
-          <div class="row">
-            <input id="cntCode" class="grow" placeholder="Stok kodu">
-            <input id="cntQty" type="number" min="0" placeholder="Fiziki stok" style="width:130px;">
-            <button class="btn primary" onclick="doCountSubmit()">Sayım Farkı Kaydet</button>
-          </div>
-          <div id="cntMsg" class="msg">Fiziki sayım farkı stok hareketine ve Logo kuyruğuna işlenir.</div>
-        </div>
-      </section>
-
-      <section id="sec-history" class="section">
-        <div class="card">
-          <div class="row">
-            <input id="histSearch" class="grow" placeholder="Fiş, kod veya açıklama filtrele..." oninput="renderHistory()">
-            <button class="btn" onclick="exportHistoryCsv()">CSV</button>
-            <button class="btn" onclick="window.print()">Yazdır</button>
-          </div>
-          <div class="table-wrap"><table><thead><tr><th>Fiş</th><th>Tarih</th><th>Ürün</th><th>Tür</th><th>Değişim</th><th>Sonrası</th><th>Açıklama</th></tr></thead><tbody id="histRows"></tbody></table></div>
-        </div>
-      </section>
-
-      <section id="sec-settings" class="section">
-        <div class="card">
-          <h3>Genel İşletme &amp; Panel Ayarları</h3>
-          <div class="row">
-            <input id="cfgName" class="grow" placeholder="İşletme Adı">
-            <input id="cfgPhone" class="grow" placeholder="Telefon">
-            <input id="cfgAddr" class="grow" placeholder="Adres">
-          </div>
-          <div class="row">
-            <input id="cfgPass" type="password" class="grow" placeholder="Yeni Panel Şifresi (boş bırakılırsa değişmez)">
-            <button class="btn primary" onclick="saveSettings()">Ayarları Kaydet</button>
-          </div>
-          <div id="cfgMsg" class="msg">Ayarlar barkod_panel_ayarlar tablosunda saklanır.</div>
-        </div>
-      </section>
-    </div>
-  </div>
-
-<script>
-const BASE = "/duzgunler/barkod";
-let ITEMS = [], HISTORY = [], BATCH = { in: [], out: [], sale: [] }, SCAN_LOG = [];
-const TITLES = {
-  overview: "Genel Bakış", products: "Ürün Yönetimi", scan: "Barkod Okutma Ekranı",
-  generator: "Barkod Oluştur", "stock-in": "Barkodlu Stok Girişi", "stock-out": "Barkodlu Stok Çıkışı",
-  pos: "Barkodlu Hızlı Satış", count: "Barkodlu Stok Sayımları", history: "İşlem Geçmişi", settings: "Ayarlar"
-};
-
-function openTab(sec) {
-  document.querySelectorAll("#sideNav button").forEach(b => b.classList.toggle("active", b.dataset.sec === sec));
-  document.querySelectorAll(".section").forEach(s => s.classList.toggle("active", s.id === "sec-" + sec));
-  document.getElementById("pageTitle").textContent = TITLES[sec] || "StockPro";
-  if (sec === "generator") renderBarcodePreview();
-}
-document.querySelectorAll("#sideNav button").forEach(b => b.addEventListener("click", () => openTab(b.dataset.sec)));
-
-async function loadAll() {
-  const [r1, r2, r3] = await Promise.all([
-    fetch(BASE + "/api/items"), fetch(BASE + "/api/history"), fetch(BASE + "/api/settings")
-  ]);
-  const d1 = await r1.json(), d2 = await r2.json(), d3 = await r3.json();
-  if (d1.ok) { ITEMS = d1.items || []; document.getElementById("qBadge").textContent = d1.queue_count || 0; }
-  if (d2.ok) HISTORY = d2.history || [];
-  if (d3.ok && d3.settings) {
-    document.getElementById("cfgName").value = d3.settings.isletme_adi || "";
-    document.getElementById("cfgPhone").value = d3.settings.telefon || "";
-    document.getElementById("cfgAddr").value = d3.settings.adres || "";
-    document.getElementById("sideBiz").textContent = d3.settings.isletme_adi || "Düzgünler Barkod";
-  }
-  renderOverview(); renderProducts(); renderHistory(); fillGenSelect();
-}
-
-function renderOverview() {
-  const totalStock = ITEMS.reduce((a, b) => a + Number(b.stock || 0), 0);
-  const lowCount = ITEMS.filter(b => Number(b.stock || 0) <= 10).length;
-  document.getElementById("kTypes").textContent = ITEMS.length;
-  document.getElementById("kStock").textContent = totalStock;
-  document.getElementById("kLow").textContent = lowCount;
-  document.getElementById("ovHistory").innerHTML = HISTORY.slice(0, 8).map(h =>
-    `<tr><td><code>${h.ref_no}</code></td><td>${h.urun_adi}</td><td><span class="badge">${h.type}</span></td><td>${h.delta}</td><td>${h.tarih}</td></tr>`
-  ).join("") || "<tr><td colspan='5'>Kayıt yok.</td></tr>";
-}
-
-function renderProducts() {
-  const q = (document.getElementById("prodSearch").value || "").toLowerCase();
-  const rows = ITEMS.filter(i => !q || [i.stok_kodu, i.name, i.category].join(" ").toLowerCase().includes(q));
-  document.getElementById("prodRows").innerHTML = rows.map(i => {
-    const low = Number(i.stock || 0) <= 10;
-    return `<tr><td><code>${i.stok_kodu}</code></td><td><b>${i.name}</b></td><td>${i.category}</td><td>${Number(i.price || 0).toFixed(2)} ₺</td><td><b>${i.stock}</b> ${i.unit}</td><td><span class="badge ${low ? "low" : ""}">${low ? "Kritik" : "Aktif"}</span></td></tr>`;
-  }).join("") || "<tr><td colspan='6'>Ürün bulunamadı.</td></tr>";
-}
-
-function doScanLookup() {
-  const code = (document.getElementById("scanInput").value || "").trim();
-  if (!code) return;
-  const found = ITEMS.find(i => i.stok_kodu.toLowerCase() === code.toLowerCase());
-  SCAN_LOG.unshift({ code, name: found ? found.name : "Tanımsız Barkod", ok: !!found, time: new Date().toLocaleTimeString("tr-TR") });
-  document.getElementById("scanResult").innerHTML = found
-    ? `<b>${found.name}</b><br>Kod: <code>${found.stok_kodu}</code> • Stok: <b>${found.stock} ${found.unit}</b> • Fiyat: <b>${Number(found.price||0).toFixed(2)} ₺</b>`
-    : `<b>Barkod Bulunamadı:</b> <code>${code}</code>`;
-  document.getElementById("scanLog").innerHTML = SCAN_LOG.slice(0, 10).map(s =>
-    `<div style="padding:8px 0;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;"><div><b>${s.code}</b><br><small>${s.name}</small></div><span class="badge ${s.ok ? "" : "low"}">${s.ok ? "Bulundu" : "Yok"}</span></div>`
-  ).join("");
-  document.getElementById("scanInput").value = "";
-}
-
-function fillGenSelect() {
-  document.getElementById("genProduct").innerHTML = ITEMS.map(i => `<option value="${i.stok_kodu}">${i.name} — ${i.stok_kodu}</option>`).join("");
-  renderBarcodePreview();
-}
-function renderBarcodePreview() {
-  const code = document.getElementById("genProduct").value || "SP-100001";
-  const it = ITEMS.find(i => i.stok_kodu === code) || { name: code, price: 0 };
-  document.getElementById("barcodePreview").innerHTML = `<b>${it.name}</b><div style="font-family:monospace;font-size:22px;letter-spacing:3px;margin:10px 0;">||| || ||| | |||||</div><div><code>${code}</code> • ${Number(it.price||0).toFixed(2)} ₺</div>`;
-}
-function downloadBarcodePng() {
-  const code = document.getElementById("genProduct").value || "barkod";
-  const c = document.createElement("canvas"); c.width = 480; c.height = 180;
-  const ctx = c.getContext("2d"); ctx.fillStyle = "#fff"; ctx.fillRect(0,0,480,180);
-  ctx.fillStyle = "#0f172a"; ctx.font = "bold 18px Arial"; ctx.fillText(code, 24, 34);
-  for (let x = 24, i = 0; x < 450; x += (i % 3 === 0 ? 6 : 3), i++) ctx.fillRect(x, 52, (i % 2 === 0 ? 4 : 2), 82);
-  const a = document.createElement("a"); a.href = c.toDataURL("image/png"); a.download = code + ".png"; a.click();
-}
-
-function addBatch(mode) {
-  const map = { in: ["inCode","inQty"], out: ["outCode","outQty"], sale: ["posCode","posQty"] };
-  const code = (document.getElementById(map[mode][0]).value || "").trim();
-  const qty = Math.max(1, Number(document.getElementById(map[mode][1]).value || 1));
-  const found = ITEMS.find(i => i.stok_kodu.toLowerCase() === code.toLowerCase());
-  if (!found) return alert("Ürün bulunamadı: " + code);
-  const ex = BATCH[mode].find(x => x.stok_kodu === found.stok_kodu);
-  if (ex) ex.adet += qty; else BATCH[mode].push({ stok_kodu: found.stok_kodu, urun_adi: found.name, adet: qty, birim_fiyat: Number(found.price || 0) });
-  document.getElementById(map[mode][0]).value = "";
-  renderBatch(mode);
-}
-function renderBatch(mode) {
-  if (mode === "in") {
-    document.getElementById("inRows").innerHTML = BATCH.in.map((x,i) => `<tr><td><code>${x.stok_kodu}</code></td><td>${x.urun_adi}</td><td>${x.adet}</td><td><button class="btn danger" onclick="BATCH.in.splice(${i},1);renderBatch('in')">X</button></td></tr>`).join("");
-  } else if (mode === "out") {
-    document.getElementById("outRows").innerHTML = BATCH.out.map((x,i) => `<tr><td><code>${x.stok_kodu}</code></td><td>${x.urun_adi}</td><td>${x.adet}</td><td><button class="btn danger" onclick="BATCH.out.splice(${i},1);renderBatch('out')">X</button></td></tr>`).join("");
-  } else {
-    document.getElementById("posRows").innerHTML = BATCH.sale.map(x => `<tr><td><code>${x.stok_kodu}</code></td><td>${x.urun_adi}</td><td>${x.adet}</td><td>${(x.adet*x.birim_fiyat).toFixed(2)} ₺</td></tr>`).join("");
-    const tot = BATCH.sale.reduce((a,b) => a + b.adet*b.birim_fiyat, 0);
-    document.getElementById("posTotal").textContent = tot.toFixed(2).replace(".", ",") + " ₺";
-  }
-}
-async function commitBatch(mode) {
-  const payload = {
-    mode, items: BATCH[mode], depo_kod: document.getElementById("depoSelect").value,
-    note: mode === "in" ? document.getElementById("inNote").value : (mode === "out" ? document.getElementById("outNote").value : ""),
-    reason: document.getElementById("outReason").value, payment_method: document.getElementById("posPay").value
-  };
-  const res = await fetch(BASE + "/api/batch", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify(payload) });
-  const data = await res.json();
-  const msgId = mode === "in" ? "inMsg" : (mode === "out" ? "outMsg" : "posMsg");
-  document.getElementById(msgId).textContent = data.ok ? ("Tamamlandı: " + data.ref_no) : ("Hata: " + data.error);
-  if (data.ok) { BATCH[mode] = []; renderBatch(mode); await loadAll(); }
-}
-
-async function doCountSubmit() {
-  const payload = {
-    stok_kodu: document.getElementById("cntCode").value.trim(),
-    counted_stock: Number(document.getElementById("cntQty").value || 0),
-    depo_kod: document.getElementById("depoSelect").value
-  };
-  const res = await fetch(BASE + "/api/count", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify(payload) });
-  const data = await res.json();
-  document.getElementById("cntMsg").textContent = data.ok ? `Sayım kaydedildi (${data.ref_no}) • Fark: ${data.diff}` : ("Hata: " + data.error);
-  if (data.ok) await loadAll();
-}
-
-function renderHistory() {
-  const q = (document.getElementById("histSearch").value || "").toLowerCase();
-  const rows = HISTORY.filter(h => !q || [h.ref_no, h.stok_kodu, h.urun_adi, h.note].join(" ").toLowerCase().includes(q));
-  document.getElementById("histRows").innerHTML = rows.map(h =>
-    `<tr><td><code>${h.ref_no}</code></td><td>${h.tarih}</td><td>${h.urun_adi}</td><td><span class="badge">${h.type}</span></td><td>${h.delta}</td><td>${h.after_stock}</td><td>${h.note || "-"}</td></tr>`
-  ).join("") || "<tr><td colspan='7'>Hareket yok.</td></tr>";
-}
-
-function downloadCsv(filename, headers, rows) {
-  const lines = [headers.join(";")].concat(rows.map(r => r.map(v => '"' + String(v ?? "").replace(/"/g,'""') + '"').join(";")));
-  const blob = new Blob(["\uFEFF" + lines.join("\n")], { type: "text/csv;charset=utf-8;" });
-  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = filename; a.click();
-}
-function exportProductsCsv() { downloadCsv("stok_listesi.csv", ["Kod","Urun","Kategori","Fiyat","Stok","Birim"], ITEMS.map(i => [i.stok_kodu,i.name,i.category,i.price,i.stock,i.unit])); }
-function exportHistoryCsv() { downloadCsv("islem_gecmisi.csv", ["Fis","Tarih","Kod","Urun","Tur","Degisim","Sonrasi","Not"], HISTORY.map(h => [h.ref_no,h.tarih,h.stok_kodu,h.urun_adi,h.type,h.delta,h.after_stock,h.note])); }
-
-async function saveSettings() {
-  const payload = {
-    isletme_adi: document.getElementById("cfgName").value.trim(),
-    telefon: document.getElementById("cfgPhone").value.trim(),
-    adres: document.getElementById("cfgAddr").value.trim(),
-    new_password: document.getElementById("cfgPass").value
-  };
-  const res = await fetch(BASE + "/api/settings", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify(payload) });
-  const data = await res.json();
-  document.getElementById("cfgMsg").textContent = data.ok ? "Ayarlar kaydedildi." : ("Hata: " + data.error);
-  document.getElementById("cfgPass").value = "";
-  await loadAll();
-}
-
-loadAll();
-</script>
-</body>
-</html>
-"""
+def _hareket_yaz(cur, urun_id, depo_id, hareket_tipi, miktar, onceki_stok, sonraki_stok, birim_fiyat, barkod, islem_no, kullanici, aciklama):
+    cur.execute(
+        """
+        INSERT INTO b2b_stok_hareketleri
+        (urun_id, depo_id, hareket_tipi, miktar, birim_fiyat, referans_no, islem_no, barkod, onceki_stok, sonraki_stok, kullanici, aciklama)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        """,
+        (urun_id, depo_id, hareket_tipi, int(miktar), float(birim_fiyat or 0), islem_no, islem_no, barkod, int(onceki_stok), int(sonraki_stok), kullanici, aciklama),
+    )
 
 
-@barkod_panel_bp.route("/")
-@barkod_auth_required
-def panel_index():
-    return render_template_string(STOCKPRO_HTML)
-
-
-@barkod_panel_bp.route("/api/items", methods=["GET"])
-@barkod_auth_required
-def api_items():
-    try:
-        items = fetch_items()
-        q_cnt = 0
+@barkod_panel_bp.route("/login", methods=["GET", "POST"])
+def barkod_login():
+    _ensure_schema()
+    error = None
+    if request.method == "POST":
+        sifre = (request.form.get("password") or "").strip()
+        conn = get_pg_conn()
+        cur = conn.cursor()
         try:
-            conn = get_pg_conn()
-            with conn:
-                _ensure_schema(conn.cursor())
-                with conn.cursor() as cur:
-                    cur.execute("SELECT COUNT(*) FROM b2b_logo_kuyrugu WHERE durum IN ('bekliyor','hata')")
-                    q_cnt = int(cur.fetchone()[0] or 0)
+            ayar = _get_ayarlar(cur)
+            ok = False
+            if ayar.get("panel_sifre_hash"):
+                ok = check_password_hash(ayar["panel_sifre_hash"], sifre)
+            if ok or sifre == os.environ.get("DZG_BARKOD_PASS", ""):
+                session["dzg_barkod_auth"] = True
+                session["dzg_barkod_user"] = "Barkod Operatörü"
+                return redirect(f"{PANEL_PREFIX}?tab=overview")
+            error = "Barkod paneli şifresi hatalı."
+        finally:
+            cur.close()
             conn.close()
-        except Exception:
-            pass
-        return jsonify({"ok": True, "items": items, "queue_count": q_cnt})
-    except Exception as e:
-        return jsonify({"ok": False, "error": str(e)}), 500
+
+    html = """
+    <!doctype html><html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Barkod Paneli Giriş</title>
+    <style>
+      body{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}
+      .card{background:#fff;padding:32px;border-radius:14px;width:100%;max-width:380px;box-shadow:0 20px 50px rgba(0,0,0,.35)}
+      h2{margin:0 0 8px;font-size:20px;color:#0f172a} p{margin:0 0 20px;color:#64748b;font-size:14px}
+      input{width:100%;padding:12px;border:1px solid #cbd5e1;border-radius:8px;font-size:15px;box-sizing:border-box;margin-bottom:14px}
+      button{width:100%;padding:12px;background:#1d4ed8;color:#fff;border:0;border-radius:8px;font-size:15px;font-weight:600;cursor:pointer}
+      .err{background:#fee2e2;color:#991b1b;padding:10px;border-radius:8px;margin-bottom:14px;font-size:13px}
+    </style></head><body>
+    <form class="card" method="post">
+      <h2>StockPro Barkod Paneli</h2>
+      <p>Devam etmek için panel şifresini girin.</p>
+      {% if error %}<div class="err">{{ error }}</div>{% endif %}
+      <input type="password" name="password" placeholder="Panel şifresi" autofocus required>
+      <button type="submit">Giriş Yap</button>
+    </form></body></html>
+    """
+    return render_template_string(html, error=error)
 
 
-@barkod_panel_bp.route("/api/history", methods=["GET"])
-@barkod_auth_required
-def api_history():
-    try:
-        return jsonify({"ok": True, "history": fetch_history()})
-    except Exception as e:
-        return jsonify({"ok": False, "error": str(e)}), 500
+@barkod_panel_bp.route("/logout")
+def barkod_logout():
+    session.pop("dzg_barkod_auth", None)
+    return redirect(f"{PANEL_PREFIX}/login")
 
 
-@barkod_panel_bp.route("/api/batch", methods=["POST"])
-@barkod_auth_required
-def api_batch():
-    body = request.get_json(force=True) or {}
-    try:
-        res = apply_batch_movement(
-            mode=body.get("mode", "in"), items=body.get("items") or [],
-            note=body.get("note", ""), depo_kod=body.get("depo_kod", "MERKEZ"),
-            payment_method=body.get("payment_method", "Nakit"), reason=body.get("reason", "Sevkiyat"),
-        )
-        return jsonify(res)
-    except Exception as e:
-        return jsonify({"ok": False, "error": str(e)}), 500
-
-
-@barkod_panel_bp.route("/api/count", methods=["POST"])
-@barkod_auth_required
-def api_count():
-    body = request.get_json(force=True) or {}
-    code = clean_code(body.get("stok_kodu"))
-    counted = int(round(num_val(body.get("counted_stock", 0))))
-    depo_kod = str(body.get("depo_kod") or "MERKEZ").strip().upper()
-    ref_no = f"SYM-{time.strftime('%y%m%d')}-{random.randint(1000, 9999)}"
+@barkod_panel_bp.route("/api/lookup")
+@panel_login_required
+def api_lookup():
+    _ensure_schema()
+    kod = (request.args.get("kod") or "").strip()
+    record = request.args.get("record") == "1"
     conn = get_pg_conn()
+    cur = conn.cursor()
     try:
-        with conn:
-            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-                _ensure_schema(cur)
-                depo_id, resolved_depo = _resolve_depo_id(cur, depo_kod)
-                cur.execute("SELECT id, stok_kodu, stok_adedi, liste_fiyati FROM b2b_urunler WHERE LOWER(TRIM(stok_kodu))=LOWER(%s) FOR UPDATE", (code,))
-                prod = cur.fetchone()
-                if not prod:
-                    return jsonify({"ok": False, "error": "Ürün bulunamadı"}), 404
-                prev = int(prod["stok_adedi"] or 0)
-                diff = counted - prev
-                cur.execute("UPDATE b2b_urunler SET stok_adedi=%s WHERE id=%s", (counted, prod["id"]))
-                if depo_id:
-                    cur.execute("""
-                        INSERT INTO b2b_depo_stoklari (depo_id, urun_id, miktar) VALUES (%s,%s,%s)
-                        ON CONFLICT (depo_id, urun_id) DO UPDATE SET miktar=EXCLUDED.miktar, guncelleme_tarihi=CURRENT_TIMESTAMP
-                    """, (depo_id, prod["id"], counted))
-                _write_move_and_queue(cur, prod["id"], depo_id, "SAYIM_FARK", diff, prod["liste_fiyati"], ref_no, f"Sayım ({resolved_depo})", "SAYIM_FARK_FISI", {"ref_no": ref_no, "stok_kodu": prod["stok_kodu"], "diff": diff})
-                return jsonify({"ok": True, "ref_no": ref_no, "diff": diff})
+        urun = _urun_bul(cur, kod)
+        kullanici = _current_user()
+        if not urun:
+            if record and kod:
+                cur.execute(
+                    "INSERT INTO b2b_barkod_okutmalar (barkod, bulundu, kullanici) VALUES (%s, FALSE, %s)",
+                    (kod, kullanici),
+                )
+                conn.commit()
+            return jsonify({"ok": False, "found": False, "barkod": kod, "mesaj": "Tanımsız Barkod"})
+
+        cur.execute(
+            """
+            SELECT hareket_tipi, miktar, kullanici, olusturma_tarihi
+            FROM b2b_stok_hareketleri
+            WHERE urun_id = %s
+            ORDER BY id DESC LIMIT 1
+            """,
+            (urun["id"],),
+        )
+        son_hareket = cur.fetchone()
+
+        if record:
+            cur.execute(
+                """
+                INSERT INTO b2b_barkod_okutmalar (barkod, urun_id, stok_kodu, urun_adi, bulundu, kullanici)
+                VALUES (%s, %s, %s, %s, TRUE, %s)
+                """,
+                (urun["barkod"], urun["id"], urun["stok_kodu"], urun["urun_adi"], kullanici),
+            )
+            conn.commit()
+
+        return jsonify({
+            "ok": True,
+            "found": True,
+            "urun": {
+                "id": urun["id"],
+                "stok_kodu": urun["stok_kodu"],
+                "barkod": urun["barkod"],
+                "urun_adi": urun["urun_adi"],
+                "kategori": urun["kategori"],
+                "birim": urun["birim"] or "Adet",
+                "stok_adedi": int(urun["stok_adedi"] or 0),
+                "min_stok": int(urun.get("min_stok") or 10),
+                "alis_fiyati": float(urun.get("alis_fiyati") or 0),
+                "liste_fiyati": float(urun["liste_fiyati"] or 0),
+                "gorsel_url": urun.get("gorsel_url") or "",
+            },
+            "son_hareket": dict(son_hareket) if son_hareket else None,
+        })
     finally:
+        cur.close()
         conn.close()
 
 
-@barkod_panel_bp.route("/api/settings", methods=["GET", "POST"])
-@barkod_auth_required
-def api_settings():
-    if request.method == "GET":
-        s = get_panel_settings(get_pg_conn)
-        s.pop("password_hash", None)
-        return jsonify({"ok": True, "settings": s})
-    body = request.get_json(force=True) or {}
-    new_pass = str(body.get("new_password") or "").strip()
+@barkod_panel_bp.route("/api/stok-hareket", methods=["POST"])
+@panel_login_required
+def api_stok_hareket():
+    _ensure_schema()
+    data = request.get_json(silent=True) or {}
+    yon = (data.get("yon") or "").strip().upper()  # GIRIS / CIKIS
+    kod = (data.get("kod") or "").strip()
+    aciklama = (data.get("aciklama") or "").strip()
+    try:
+        miktar = int(data.get("miktar") or 0)
+    except (TypeError, ValueError):
+        miktar = 0
+
+    if yon not in {"GIRIS", "CIKIS"} or not kod or miktar <= 0:
+        return jsonify({"ok": False, "mesaj": "Geçerli barkod ve miktar girin."}), 400
+
     conn = get_pg_conn()
+    cur = conn.cursor()
     try:
-        with conn:
-            with conn.cursor() as cur:
-                cur.execute("""
-                    UPDATE public.barkod_panel_ayarlar
-                    SET isletme_adi=%s, telefon=%s, adres=%s, updated_at=NOW()
-                    WHERE id=1
-                """, (
-                    str(body.get("isletme_adi") or "Düzgünler Barkod & Stok").strip(),
-                    str(body.get("telefon") or "").strip(),
-                    str(body.get("adres") or "").strip(),
-                ))
-        if new_pass:
-            update_panel_password_in_db(new_pass, get_pg_conn)
-        return jsonify({"ok": True})
-    except Exception as e:
-        return jsonify({"ok": False, "error": str(e)}), 500
+        urun = _urun_bul(cur, kod)
+        if not urun:
+            return jsonify({"ok": False, "mesaj": f"Barkod bulunamadı: {kod}"}), 404
 
+        cur.execute("SELECT id, stok_adedi FROM b2b_urunler WHERE id = %s FOR UPDATE", (urun["id"],))
+        kilit = cur.fetchone()
+        onceki = int(kilit["stok_adedi"] or 0)
+        if yon == "CIKIS" and onceki < miktar:
+            conn.rollback()
+            return jsonify({"ok": False, "mesaj": f"Yetersiz stok (Mevcut: {onceki})"}), 400
 
-@barkod_panel_bp.route("/api/upload-image", methods=["POST"])
-@barkod_auth_required
-def api_upload_image():
-    f = request.files.get("file")
-    if not f:
-        return jsonify({"ok": False, "error": "Dosya yok"}), 400
-    try:
-        url = upload_product_image_to_supabase(
-            f.read(),
-            request.form.get("stok_kodu") or "urun",
-            remove_bg=str(request.form.get("remove_bg", "1")).lower() in ("1", "true", "on"),
-            tolerance=float(request.form.get("tolerance", "38") or 38),
+        sonraki = onceki + miktar if yon == "GIRIS" else onceki - miktar
+        cur.execute("UPDATE b2b_urunler SET stok_adedi = %s WHERE id = %s", (sonraki, urun["id"]))
+
+        prefix = "GIR" if yon == "GIRIS" else "CIK"
+        islem_no = f"{prefix}-{datetime.now().strftime('%y%m%d')}-{random.randint(1000,9999)}"
+        hareket_tipi = "STOK_GIRIS" if yon == "GIRIS" else "STOK_CIKIS"
+        kullanici = _current_user()
+
+        _hareket_yaz(
+            cur,
+            urun["id"],
+            None,
+            hareket_tipi,
+            miktar if yon == "GIRIS" else -miktar,
+            onceki,
+            sonraki,
+            urun["liste_fiyati"],
+            urun["barkod"],
+            islem_no,
+            kullanici,
+            aciklama or ("Stok Girişi" if yon == "GIRIS" else "Stok Çıkışı"),
         )
-        return jsonify({"ok": True, "gorsel_url": url})
+        _logo_kuyruga_ekle(
+            cur,
+            "b2b_stok_hareketleri",
+            islem_no,
+            hareket_tipi,
+            {
+                "islem_no": islem_no,
+                "stok_kodu": urun["stok_kodu"],
+                "barkod": urun["barkod"],
+                "miktar": miktar,
+                "onceki_stok": onceki,
+                "sonraki_stok": sonraki,
+                "kullanici": kullanici,
+            },
+        )
+        conn.commit()
+        return jsonify({
+            "ok": True,
+            "islem_no": islem_no,
+            "urun_adi": urun["urun_adi"],
+            "onceki_stok": onceki,
+            "sonraki_stok": sonraki,
+        })
     except Exception as e:
-        sync_logger.exception("UPLOAD_ERR")
-        return jsonify({"ok": False, "error": str(e)}), 500
+        conn.rollback()
+        return jsonify({"ok": False, "mesaj": str(e)}), 500
+    finally:
+        cur.close()
+        conn.close()
+
+
+@barkod_panel_bp.route("/api/satis-tamamla", methods=["POST"])
+@panel_login_required
+def api_satis_tamamla():
+    _ensure_schema()
+    data = request.get_json(silent=True) or {}
+    odeme_turu = (data.get("odeme_turu") or "Nakit").strip()
+    notlar = (data.get("notlar") or "").strip()
+    kalemler = data.get("kalemler") or []
+
+    if not isinstance(kalemler, list) or not kalemler:
+        return jsonify({"ok": False, "mesaj": "Sepet boş."}), 400
+
+    conn = get_pg_conn()
+    cur = conn.cursor()
+    try:
+        hazir = []
+        toplam_miktar = 0
+        genel_toplam = 0.0
+        kullanici = _current_user()
+        fis_no = f"FIS-{datetime.now().strftime('%y%m%d')}-{random.randint(1000,9999)}"
+        islem_no = f"SAT-{datetime.now().strftime('%y%m%d')}-{random.randint(1000,9999)}"
+
+        for k in kalemler:
+            kod = (k.get("barkod") or k.get("stok_kodu") or "").strip()
+            miktar = int(k.get("miktar") or 0)
+            if not kod or miktar <= 0:
+                continue
+            urun = _urun_bul(cur, kod)
+            if not urun:
+                conn.rollback()
+                return jsonify({"ok": False, "mesaj": f"Ürün bulunamadı: {kod}"}), 404
+
+            cur.execute("SELECT id, stok_adedi FROM b2b_urunler WHERE id = %s FOR UPDATE", (urun["id"],))
+            kilit = cur.fetchone()
+            onceki = int(kilit["stok_adedi"] or 0)
+            if onceki < miktar:
+                conn.rollback()
+                return jsonify({"ok": False, "mesaj": f"{urun['urun_adi']} için yetersiz stok ({onceki})."}), 400
+
+            sonraki = onceki - miktar
+            cur.execute("UPDATE b2b_urunler SET stok_adedi = %s WHERE id = %s", (sonraki, urun["id"]))
+
+            birim_fiyat = float(urun["liste_fiyati"] or 0)
+            satir_tutar = round(birim_fiyat * miktar, 2)
+            toplam_miktar += miktar
+            genel_toplam = round(genel_toplam + satir_tutar, 2)
+
+            hazir.append({
+                "urun_id": urun["id"],
+                "stok_kodu": urun["stok_kodu"],
+                "barkod": urun["barkod"],
+                "urun_adi": urun["urun_adi"],
+                "birim": urun["birim"] or "Adet",
+                "miktar": miktar,
+                "birim_fiyat": birim_fiyat,
+                "satir_tutar": satir_tutar,
+            })
+
+            _hareket_yaz(
+                cur,
+                urun["id"],
+                None,
+                "BARKODLU_SATIS",
+                -miktar,
+                onceki,
+                sonraki,
+                birim_fiyat,
+                urun["barkod"],
+                islem_no,
+                kullanici,
+                f"Hızlı Satış ({odeme_turu}) — Fiş: {fis_no}",
+            )
+
+        if not hazir:
+            conn.rollback()
+            return jsonify({"ok": False, "mesaj": "Geçerli satış kalemi yok."}), 400
+
+        cur.execute(
+            """
+            INSERT INTO b2b_satis_fisleri
+            (fis_no, odeme_turu, notlar, kasiyer, kalem_sayisi, toplam_miktar, genel_toplam, kalemler_json)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            RETURNING id
+            """,
+            (
+                fis_no,
+                odeme_turu,
+                notlar,
+                kullanici,
+                len(hazir),
+                toplam_miktar,
+                genel_toplam,
+                json.dumps(hazir, ensure_ascii=False),
+            ),
+        )
+        fis_id = cur.fetchone()["id"]
+        _logo_kuyruga_ekle(
+            cur,
+            "b2b_satis_fisleri",
+            fis_id,
+            "BARKODLU_SATIS_FISI",
+            {"fis_no": fis_no, "odeme_turu": odeme_turu, "genel_toplam": genel_toplam, "kalemler": hazir},
+        )
+        conn.commit()
+        return jsonify({"ok": True, "fis_id": fis_id, "fis_no": fis_no, "genel_toplam": genel_toplam})
+    except Exception as e:
+        conn.rollback()
+        return jsonify({"ok": False, "mesaj": str(e)}), 500
+    finally:
+        cur.close()
+        conn.close()
+
+
+@barkod_panel_bp.route("/sales/<int:fis_id>/receipt")
+@panel_login_required
+def sale_receipt(fis_id):
+    _ensure_schema()
+    conn = get_pg_conn()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT * FROM b2b_satis_fisleri WHERE id = %s", (fis_id,))
+        fis = cur.fetchone()
+        ayar = _get_ayarlar(cur)
+    finally:
+        cur.close()
+        conn.close()
+
+    if not fis:
+        return "Fiş bulunamadı", 404
+
+    kalemler = []
+    try:
+        kalemler = json.loads(fis["kalemler_json"] or "[]")
+    except Exception:
+        kalemler = []
+
+    html = """
+    <!doctype html><html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Fiş {{ fis.fis_no }}</title>
+    <style>
+      body{font-family:system-ui,-apple-system,sans-serif;background:#f1f5f9;margin:0;padding:24px;display:flex;flex-direction:column;align-items:center}
+      .receipt{width:340px;background:#fff;padding:22px;border:1px solid #cbd5e1;box-shadow:0 8px 24px rgba(15,23,42,.08)}
+      .badge{border:1px solid #0f172a;text-align:center;font-size:11px;font-weight:700;padding:6px;margin-bottom:12px}
+      .center{text-align:center} .muted{color:#64748b;font-size:12px}
+      hr{border:0;border-top:1px dashed #94a3b8;margin:12px 0}
+      .row{display:flex;justify-content:space-between;font-size:13px;margin:4px 0}
+      .total{display:flex;justify-content:space-between;font-size:16px;font-weight:800;margin-top:8px}
+      .actions{display:flex;gap:10px;margin-top:18px}
+      button,a{padding:10px 16px;border-radius:8px;font-weight:600;text-decoration:none;cursor:pointer;border:1px solid #cbd5e1;font-size:14px}
+      .btn-pri{background:#1d4ed8;color:#fff;border-color:#1d4ed8}
+      .btn-sec{background:#fff;color:#0f172a}
+      @media print{.actions{display:none} body{background:#fff;padding:0} .receipt{box-shadow:none;border:0}}
+    </style></head><body>
+    <div class="receipt">
+      {% if ayar.demo_fis_etiketi %}<div class="badge">SATIŞ FİŞİ — MALİ DEĞERİ YOKTUR</div>{% endif %}
+      <div class="center">
+        <div style="font-weight:700;font-size:15px">{{ ayar.isletme_adi }}</div>
+        <div class="muted">{{ ayar.adres }}</div>
+        <div class="muted">Tel: {{ ayar.telefon }}</div>
+      </div>
+      <hr>
+      <div class="row"><span>Fiş No:</span><strong>{{ fis.fis_no }}</strong></div>
+      <div class="row"><span>Tarih:</span><span>{{ fis.olusturma_tarihi.strftime('%d.%m.%Y %H:%M:%S') if fis.olusturma_tarihi else '' }}</span></div>
+      <div class="row"><span>Kasiyer:</span><span>{{ fis.kasiyer }}</span></div>
+      <div class="row"><span>Ödeme:</span><strong>{{ fis.odeme_turu }}</strong></div>
+      <hr>
+      {% for k in kalemler %}
+        <div style="font-weight:600;font-size:13px">{{ k.urun_adi }}</div>
+        <div class="row"><span>{{ k.miktar }} {{ k.birim }} x {{ '%.2f'|format(k.birim_fiyat) }} ₺</span><strong>{{ '%.2f'|format(k.satir_tutar) }} ₺</strong></div>
+      {% endfor %}
+      <hr>
+      <div class="total"><span>GENEL TOPLAM</span><span>{{ '%.2f'|format(fis.genel_toplam) }} ₺</span></div>
+      <hr>
+      <div class="center muted">{{ ayar.fis_alt_bilgisi }}</div>
+    </div>
+    <div class="actions">
+      <button class="btn-pri" onclick="window.print()">Fişi Yazdır</button>
+      <a class="btn-sec" href="{{ prefix }}?tab=sales">Kasa Ekranına Dön</a>
+    </div></body></html>
+    """
+    return render_template_string(html, fis=fis, kalemler=kalemler, ayar=ayar, prefix=PANEL_PREFIX)
+
+
+@barkod_panel_bp.route("/api/sayim/baslat", methods=["POST"])
+@panel_login_required
+def api_sayim_baslat():
+    _ensure_schema()
+    data = request.get_json(silent=True) or {}
+    aciklama = (data.get("aciklama") or "").strip()
+    sayim_no = f"SYM-{datetime.now().strftime('%y%m%d')}-{''.join(random.choices('ABCDEFGHJKLMNPQRSTUVWXYZ23456789', k=5))}"
+    conn = get_pg_conn()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """
+            INSERT INTO b2b_sayim_oturumlari (sayim_no, aciklama, durum, baslatan)
+            VALUES (%s, %s, 'devam_ediyor', %s)
+            RETURNING id
+            """,
+            (sayim_no, aciklama, _current_user()),
+        )
+        sid = cur.fetchone()["id"]
+        conn.commit()
+        return jsonify({"ok": True, "id": sid, "sayim_no": sayim_no})
+    finally:
+        cur.close()
+        conn.close()
+
+
+@barkod_panel_bp.route("/api/sayim/<int:sid>/okut", methods=["POST"])
+@panel_login_required
+def api_sayim_okut(sid):
+    _ensure_schema()
+    data = request.get_json(silent=True) or {}
+    kod = (data.get("kod") or "").strip()
+    try:
+        adet = int(data.get("adet") or 1)
+    except (TypeError, ValueError):
+        adet = 1
+
+    conn = get_pg_conn()
+    cur = conn.cursor()
+    try:
+        urun = _urun_bul(cur, kod)
+        if not urun:
+            return jsonify({"ok": False, "mesaj": f"Barkod bulunamadı: {kod}"}), 404
+
+        sistem_stok = int(urun["stok_adedi"] or 0)
+        cur.execute(
+            """
+            INSERT INTO b2b_sayim_kalemleri (oturum_id, urun_id, barkod, sistem_stok, sayilan_stok)
+            VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT (oturum_id, urun_id) DO UPDATE
+            SET sayilan_stok = b2b_sayim_kalemleri.sayilan_stok + EXCLUDED.sayilan_stok,
+                guncelleme_tarihi = CURRENT_TIMESTAMP
+            """,
+            (sid, urun["id"], urun["barkod"], sistem_stok, adet),
+        )
+        conn.commit()
+        return jsonify({"ok": True})
+    finally:
+        cur.close()
+        conn.close()
+
+
+@barkod_panel_bp.route("/api/sayim/<int:sid>/kalem/<int:kid>", methods=["POST", "DELETE"])
+@panel_login_required
+def api_sayim_kalem(sid, kid):
+    _ensure_schema()
+    conn = get_pg_conn()
+    cur = conn.cursor()
+    try:
+        if request.method == "DELETE":
+            cur.execute("DELETE FROM b2b_sayim_kalemleri WHERE id = %s AND oturum_id = %s", (kid, sid))
+        else:
+            data = request.get_json(silent=True) or {}
+            sayilan = max(0, int(data.get("sayilan_stok") or 0))
+            cur.execute(
+                "UPDATE b2b_sayim_kalemleri SET sayilan_stok = %s, guncelleme_tarihi = CURRENT_TIMESTAMP WHERE id = %s AND oturum_id = %s",
+                (sayilan, kid, sid),
+            )
+        conn.commit()
+        return jsonify({"ok": True})
+    finally:
+        cur.close()
+        conn.close()
+
+
+@barkod_panel_bp.route("/api/sayim/<int:sid>/tamamla", methods=["POST"])
+@panel_login_required
+def api_sayim_tamamla(sid):
+    _ensure_schema()
+    conn = get_pg_conn()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT * FROM b2b_sayim_oturumlari WHERE id = %s FOR UPDATE", (sid,))
+        oturum = cur.fetchone()
+        if not oturum:
+            return jsonify({"ok": False, "mesaj": "Sayım oturumu bulunamadı."}), 404
+
+        cur.execute(
+            """
+            SELECT k.*, u.stok_kodu, u.urun_adi, u.liste_fiyati
+            FROM b2b_sayim_kalemleri k
+            JOIN b2b_urunler u ON u.id = k.urun_id
+            WHERE k.oturum_id = %s
+            """,
+            (sid,),
+        )
+        kalemler = cur.fetchall()
+        fark_listesi = []
+        kullanici = _current_user()
+
+        for k in kalemler:
+            cur.execute("SELECT id, stok_adedi FROM b2b_urunler WHERE id = %s FOR UPDATE", (k["urun_id"],))
+            u_lock = cur.fetchone()
+            onceki = int(u_lock["stok_adedi"] or 0)
+            sayilan = int(k["sayilan_stok"] or 0)
+            fark = sayilan - onceki
+            if fark != 0:
+                cur.execute("UPDATE b2b_urunler SET stok_adedi = %s WHERE id = %s", (sayilan, k["urun_id"]))
+                _hareket_yaz(
+                    cur,
+                    k["urun_id"],
+                    None,
+                    "SAYIM_FAZLA" if fark > 0 else "SAYIM_EKSIK",
+                    fark,
+                    onceki,
+                    sayilan,
+                    k["liste_fiyati"],
+                    k["barkod"],
+                    oturum["sayim_no"],
+                    kullanici,
+                    f"Sayım farkı ({oturum['sayim_no']})",
+                )
+                fark_listesi.append({
+                    "stok_kodu": k["stok_kodu"],
+                    "barkod": k["barkod"],
+                    "onceki_stok": onceki,
+                    "sayilan_stok": sayilan,
+                    "fark": fark,
+                })
+
+        cur.execute(
+            """
+            UPDATE b2b_sayim_oturumlari
+            SET durum = 'tamamlandi', onaylayan = %s, tamamlanma_tarihi = CURRENT_TIMESTAMP
+            WHERE id = %s
+            """,
+            (kullanici, sid),
+        )
+        _logo_kuyruga_ekle(
+            cur,
+            "b2b_sayim_oturumlari",
+            sid,
+            "SAYIM_FARK_FISI",
+            {"sayim_no": oturum["sayim_no"], "farklar": fark_listesi},
+        )
+        conn.commit()
+        return jsonify({"ok": True, "fark_sayisi": len(fark_listesi)})
+    except Exception as e:
+        conn.rollback()
+        return jsonify({"ok": False, "mesaj": str(e)}), 500
+    finally:
+        cur.close()
+        conn.close()
+
+
+@barkod_panel_bp.route("/api/export", methods=["POST"])
+@panel_login_required
+def api_export():
+    _ensure_schema()
+    data = request.get_json(silent=True) or {}
+    fmt = (data.get("format") or "csv").lower()
+    scope = (data.get("scope") or "selected").lower()
+    selected_ids = [int(x) for x in (data.get("ids") or []) if str(x).isdigit()]
+    columns = data.get("columns") or ["urun_adi", "stok_kodu", "barkod", "kategori", "stok_adedi", "liste_fiyati"]
+    kategori = (data.get("kategori") or "").strip()
+
+    conn = get_pg_conn()
+    cur = conn.cursor()
+    try:
+        sql = """
+            SELECT u.id, u.stok_kodu, COALESCE(b.barkod, u.stok_kodu) AS barkod,
+                   u.urun_adi, u.kategori, u.birim, u.stok_adedi, u.min_stok,
+                   u.alis_fiyati, u.liste_fiyati, u.aktif
+            FROM b2b_urunler u
+            LEFT JOIN b2b_barkodlar b ON b.urun_id = u.id
+            WHERE 1=1
+        """
+        params = []
+        if scope == "selected":
+            if selected_ids:
+                sql += " AND u.id = ANY(%s)"
+                params.append(selected_ids)
+        elif scope == "low_stock":
+            sql += " AND COALESCE(u.stok_adedi,0) <= COALESCE(u.min_stok,10)"
+        elif scope == "out_of_stock":
+            sql += " AND COALESCE(u.stok_adedi,0) <= 0"
+        elif scope == "category" and kategori:
+            sql += " AND u.kategori = %s"
+            params.append(kategori)
+        sql += " ORDER BY u.id ASC"
+        cur.execute(sql, params)
+        rows = [dict(r) for r in cur.fetchall()]
+    finally:
+        cur.close()
+        conn.close()
+
+    col_labels = {
+        "urun_adi": "Ürün Adı",
+        "stok_kodu": "Ürün Kodu",
+        "barkod": "Barkod Numarası",
+        "kategori": "Kategori",
+        "birim": "Birim",
+        "stok_adedi": "Mevcut Stok",
+        "min_stok": "Minimum Stok",
+        "alis_fiyati": "Alış Fiyatı",
+        "liste_fiyati": "Satış Fiyatı",
+        "aktif": "Durum",
+    }
+    active_cols = [c for c in columns if c in col_labels] or list(col_labels.keys())
+
+    if fmt == "xml":
+        root = ET.Element("urunler")
+        for r in rows:
+            item = ET.SubElement(root, "urun")
+            for c in active_cols:
+                el = ET.SubElement(item, c)
+                el.text = str(r.get(c) if r.get(c) is not None else "")
+        xml_bytes = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+        return Response(xml_bytes, mimetype="application/xml; charset=utf-8", headers={"Content-Disposition": 'attachment; filename="urunler.xml"'})
+
+    buf = io.StringIO()
+    writer = csv.writer(buf, delimiter=";")
+    writer.writerow([col_labels[c] for c in active_cols])
+    for r in rows:
+        writer.writerow([r.get(c, "") for c in active_cols])
+    ext = "csv" if fmt in {"csv", "xlsx"} else "txt"
+    return Response(
+        "\ufeff" + buf.getvalue(),
+        mimetype="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="urunler.{ext}"'},
+    )
+
+
+@barkod_panel_bp.route("/api/logo-queue/transfer", methods=["POST"])
+@panel_login_required
+def api_logo_transfer():
+    data = request.get_json(silent=True) or {}
+    ids = data.get("ids") or []
+    transfer_all = bool(data.get("all"))
+    if not transfer_all and not ids:
+        return jsonify({"ok": False, "mesaj": "Aktarılacak kayıt seçilmedi."}), 400
+    updated = transfer_logo_queue_ids(get_pg_conn, _ensure_schema, [] if transfer_all else ids, is_retry=False)
+    return jsonify({"ok": True, "updated": len(updated)})
+
+
+@barkod_panel_bp.route("/api/logo-queue/retry", methods=["POST"])
+@panel_login_required
+def api_logo_retry():
+    data = request.get_json(silent=True) or {}
+    ids = data.get("ids") or []
+    if not ids:
+        return jsonify({"ok": False, "mesaj": "Kayıt seçilmedi."}), 400
+    updated = transfer_logo_queue_ids(get_pg_conn, _ensure_schema, ids, is_retry=True)
+    return jsonify({"ok": True, "updated": len(updated)})
+
+
+@barkod_panel_bp.route("", methods=["GET", "POST"])
+@barkod_panel_bp.route("/", methods=["GET", "POST"])
+@panel_login_required
+def panel_home():
+    _ensure_schema()
+    conn = get_pg_conn()
+    cur = conn.cursor()
+    try:
+        if request.method == "POST":
+            action = request.form.get("action", "")
+            if action == "save_settings":
+                cur.execute(
+                    """
+                    UPDATE b2b_barkod_ayarlar
+                    SET isletme_adi=%s, telefon=%s, adres=%s,
+                        varsayilan_standart=%s, varsayilan_etiket_boyutu=%s,
+                        fis_alt_bilgisi=%s, demo_fis_etiketi=%s,
+                        ses_uyari=%s, titresim_uyari=%s, otomatik_odak=%s,
+                        guncelleme_tarihi=CURRENT_TIMESTAMP
+                    WHERE id=1
+                    """,
+                    (
+                        request.form.get("isletme_adi", "").strip(),
+                        request.form.get("telefon", "").strip(),
+                        request.form.get("adres", "").strip(),
+                        request.form.get("varsayilan_standart", "CODE128").strip(),
+                        request.form.get("varsayilan_etiket_boyutu", "50x30").strip(),
+                        request.form.get("fis_alt_bilgisi", "").strip(),
+                        request.form.get("demo_fis_etiketi") == "1",
+                        request.form.get("ses_uyari") == "1",
+                        request.form.get("titresim_uyari") == "1",
+                        request.form.get("otomatik_odak") == "1",
+                    ),
+                )
+                conn.commit()
+                return redirect(f"{PANEL_PREFIX}?tab=settings&saved=1")
+
+            if action == "add_product":
+                stok_kodu = request.form.get("stok_kodu", "").strip().upper()
+                barkod = request.form.get("barkod", "").strip() or stok_kodu
+                urun_adi = request.form.get("urun_adi", "").strip()
+                kategori = request.form.get("kategori", "Genel").strip()
+                birim = request.form.get("birim", "Adet").strip()
+                alis = float(request.form.get("alis_fiyati") or 0)
+                satis = float(request.form.get("liste_fiyati") or 0)
+                stok = int(request.form.get("stok_adedi") or 0)
+                min_stok = int(request.form.get("min_stok") or 10)
+                cur.execute(
+                    """
+                    INSERT INTO b2b_urunler (stok_kodu, urun_adi, kategori, birim, alis_fiyati, liste_fiyati, stok_adedi, min_stok, aktif)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,TRUE) RETURNING id
+                    """,
+                    (stok_kodu, urun_adi, kategori, birim, alis, satis, stok, min_stok),
+                )
+                uid = cur.fetchone()["id"]
+                cur.execute(
+                    "INSERT INTO b2b_barkodlar (urun_id, barkod, birim, carpan) VALUES (%s,%s,%s,1) ON CONFLICT (barkod) DO NOTHING",
+                    (uid, barkod, birim),
+                )
+                conn.commit()
+                return redirect(f"{PANEL_PREFIX}?tab=products")
+
+        ayar = _get_ayarlar(cur)
+        tab = request.args.get("tab", "overview")
+        sayim_id = request.args.get("sayim_id", type=int)
+        print_mode = request.args.get("print_mode") == "1"
+
+        # Genel Bakış metrikleri (bugün)
+        cur.execute("SELECT COUNT(*) AS c FROM b2b_barkod_okutmalar WHERE DATE(tarih) = CURRENT_DATE")
+        bugun_okutma = int(cur.fetchone()["c"] or 0)
+        cur.execute("SELECT COALESCE(SUM(ABS(miktar)),0) AS s FROM b2b_stok_hareketleri WHERE hareket_tipi IN ('STOK_GIRIS','MAL_KABUL') AND DATE(olusturma_tarihi) = CURRENT_DATE")
+        bugun_giris = int(cur.fetchone()["s"] or 0)
+        cur.execute("SELECT COALESCE(SUM(ABS(miktar)),0) AS s FROM b2b_stok_hareketleri WHERE hareket_tipi IN ('STOK_CIKIS','BARKODLU_SATIS','SATIS_B2B','SATIS_B2C') AND DATE(olusturma_tarihi) = CURRENT_DATE")
+        bugun_cikis = int(cur.fetchone()["s"] or 0)
+        cur.execute("SELECT COALESCE(SUM(toplam_miktar),0) AS s FROM b2b_satis_fisleri WHERE DATE(olusturma_tarihi) = CURRENT_DATE")
+        bugun_satis_adedi = int(cur.fetchone()["s"] or 0)
+
+        # Ürünler
+        q = (request.args.get("q") or "").strip()
+        kat = (request.args.get("kategori") or "").strip()
+        durum_f = (request.args.get("durum") or "").strip()
+        kritik_f = request.args.get("kritik") == "1"
+
+        sql_u = """
+            SELECT u.*, COALESCE(b.barkod, u.stok_kodu) AS barkod
+            FROM b2b_urunler u
+            LEFT JOIN b2b_barkodlar b ON b.urun_id = u.id
+            WHERE 1=1
+        """
+        params_u = []
+        if q:
+            sql_u += " AND (u.urun_adi ILIKE %s OR u.stok_kodu ILIKE %s OR COALESCE(b.barkod,'') ILIKE %s)"
+            like = f"%{q}%"
+            params_u.extend([like, like, like])
+        if kat:
+            sql_u += " AND u.kategori = %s"
+            params_u.append(kat)
+        if durum_f == "aktif":
+            sql_u += " AND COALESCE(u.aktif, TRUE) = TRUE"
+        elif durum_f == "pasif":
+            sql_u += " AND COALESCE(u.aktif, TRUE) = FALSE"
+        if kritik_f:
+            sql_u += " AND COALESCE(u.stok_adedi,0) <= COALESCE(u.min_stok,10)"
+        sql_u += " ORDER BY u.id ASC"
+        cur.execute(sql_u, params_u)
+        urunler = [dict(r) for r in cur.fetchall()]
+
+        cur.execute("SELECT DISTINCT kategori FROM b2b_urunler ORDER BY kategori")
+        kategoriler = [r["kategori"] for r in cur.fetchall() if r["kategori"]]
+
+        # Hareketler (Logo sync hariç)
+        cur.execute(
+            """
+            SELECT h.*, u.stok_kodu, u.urun_adi
+            FROM b2b_stok_hareketleri h
+            LEFT JOIN b2b_urunler u ON u.id = h.urun_id
+            WHERE h.hareket_tipi NOT LIKE 'LOGO%%'
+            ORDER BY h.id DESC LIMIT 100
+            """
+        )
+        hareketler = [dict(r) for r in cur.fetchall()]
+
+        son_girisler = [h for h in hareketler if "GIRIS" in (h.get("hareket_tipi") or "") or "KABUL" in (h.get("hareket_tipi") or "")][:15]
+        son_cikislar = [h for h in hareketler if "CIKIS" in (h.get("hareket_tipi") or "") or "SATIS" in (h.get("hareket_tipi") or "")][:15]
+        overview_islemler = hareketler[:15]
+
+        cur.execute("SELECT * FROM b2b_barkod_okutmalar ORDER BY id DESC LIMIT 25")
+        son_okutmalar = [dict(r) for r in cur.fetchall()]
+
+        cur.execute("SELECT * FROM b2b_satis_fisleri ORDER BY id DESC LIMIT 30")
+        satis_fisleri = [dict(r) for r in cur.fetchall()]
+
+        cur.execute("SELECT * FROM b2b_sayim_oturumlari ORDER BY id DESC LIMIT 50")
+        sayim_oturumlari = [dict(r) for r in cur.fetchall()]
+
+        aktif_sayim = None
+        sayim_kalemleri = []
+        if sayim_id:
+            cur.execute("SELECT * FROM b2b_sayim_oturumlari WHERE id = %s", (sayim_id,))
+            aktif_sayim = cur.fetchone()
+            if aktif_sayim:
+                cur.execute(
+                    """
+                    SELECT k.*, u.stok_kodu, u.urun_adi
+                    FROM b2b_sayim_kalemleri k
+                    JOIN b2b_urunler u ON u.id = k.urun_id
+                    WHERE k.oturum_id = %s ORDER BY k.id DESC
+                    """,
+                    (sayim_id,),
+                )
+                sayim_kalemleri = [dict(r) for r in cur.fetchall()]
+
+        queue_durum = request.args.get("queue_durum", "")
+        logo_kuyrugu = fetch_logo_queue(get_pg_conn, None, durum=queue_durum, limit=200)
+    finally:
+        cur.close()
+        conn.close()
+
+    template = """
+    <!doctype html><html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>StockPro — Barkod & Stok Yönetimi</title>
+    <style>
+      :root{--bg:#f8fafc;--side:#0f172a;--pri:#1d4ed8;--border:#e2e8f0;--text:#0f172a;--muted:#64748b}
+      *{box-sizing:border-box} body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);display:flex;min-height:100vh}
+      aside{width:240px;background:var(--side);color:#cbd5e1;padding:20px 12px;flex-shrink:0;display:flex;flex-direction:column;gap:4px}
+      .brand{color:#fff;font-weight:700;font-size:17px;padding:6px 12px 18px;border-bottom:1px solid #1e293b;margin-bottom:8px}
+      .nav-btn{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:8px;color:#cbd5e1;text-decoration:none;font-size:14px}
+      .nav-btn:hover{background:#1e293b;color:#fff}
+      .nav-btn.active{background:var(--pri);color:#fff;font-weight:600}
+      main{flex:1;padding:24px;overflow:auto}
+      .top-bar{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px;flex-wrap:wrap;gap:12px}
+      .cards{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-bottom:20px}
+      .card{background:#fff;border:1px solid var(--border);border-radius:12px;padding:18px}
+      .kpi-label{font-size:13px;color:var(--muted)} .kpi-val{font-size:28px;font-weight:800;margin-top:6px}
+      .btn{display:inline-flex;align-items:center;gap:6px;padding:9px 14px;border-radius:8px;border:1px solid var(--border);background:#fff;color:var(--text);font-size:13px;font-weight:600;cursor:pointer;text-decoration:none}
+      .btn-pri{background:var(--pri);color:#fff;border-color:var(--pri)}
+      .btn-danger{background:#dc2626;color:#fff;border-color:#dc2626}
+      table{width:100%;border-collapse:collapse;font-size:13px}
+      th,td{padding:10px 12px;border-bottom:1px solid var(--border);text-align:left}
+      th{color:var(--muted);font-size:12px;text-transform:uppercase;background:#f8fafc}
+      .row-crit{background:#fef2f2}
+      .pill{display:inline-block;padding:3px 9px;border-radius:999px;font-size:12px;font-weight:600;background:#e2e8f0}
+      .pill-ok{background:#dcfce7;color:#166534} .pill-warn{background:#fef9c3;color:#854d0e} .pill-err{background:#fee2e2;color:#991b1b}
+      .sel-bar{background:#eff6ff;border:1px solid #bfdbfe;padding:12px 16px;border-radius:10px;display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;flex-wrap:wrap;gap:10px}
+      .filters{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px;align-items:center}
+      input,select,textarea{padding:9px 11px;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;background:#fff}
+      .grid-2{display:grid;grid-template-columns:2fr 1fr;gap:16px}
+      .modal-backdrop{position:fixed;inset:0;background:rgba(15,23,42,.55);display:none;align-items:center;justify-content:center;z-index:999}
+      .modal-backdrop.open{display:flex}
+      .modal{background:#fff;border-radius:14px;padding:24px;width:100%;max-width:680px;max-height:90vh;overflow:auto}
+      .col-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:10px 0 18px}
+      .label-preview{border:1px solid #cbd5e1;border-radius:10px;padding:14px;text-align:center;background:#fff;width:240px;margin:0 auto}
+      .bars{height:48px;background:repeating-linear-gradient(90deg,#0f172a 0 2px,#fff 2px 4px,#0f172a 4px 7px,#fff 7px 8px);margin:8px 0}
+      @media print{aside,.no-print{display:none!important} main{padding:0}}
+    </style></head><body>
+    <aside class="no-print">
+      <div class="brand">StockPro<div style="font-size:11px;color:#94a3b8;font-weight:400">Barkod & Stok Paneli</div></div>
+      {% set nav = [
+        ('overview','Genel Bakış'),
+        ('products','Ürünler'),
+        ('scan','Barkod Okut'),
+        ('generate','Barkod Oluştur'),
+        ('stock-in','Stok Girişi'),
+        ('stock-out','Stok Çıkışı'),
+        ('sales','Barkodlu Satış'),
+        ('counts','Barkodlu Sayım'),
+        ('history','İşlem Geçmişi'),
+        ('logo-queue','Logo Kuyruğu'),
+        ('settings','Ayarlar')
+      ] %}
+      {% for key, label in nav %}
+        <a class="nav-btn {{ 'active' if tab==key else '' }}" href="{{ prefix }}?tab={{ key }}">{{ label }}</a>
+      {% endfor %}
+      <a class="nav-btn" href="/duzgunler/admin" style="margin-top:auto">Admin Panele Dön</a>
+    </aside>
+    <main>
+      <div class="top-bar no-print">
+        <div>
+          <h2 style="margin:0">{{ dict(nav).get(tab, 'Genel Bakış') }}</h2>
+          <div style="font-size:12px;color:var(--muted)">{{ ayar.isletme_adi }}</div>
+        </div>
+        <div style="display:flex;gap:8px">
+          <a class="btn" href="{{ prefix }}?tab=scan">Hızlı Okut</a>
+          <a class="btn" href="{{ prefix }}?tab=settings&print_test=1">Test Barkod Sayfası</a>
+        </div>
+      </div>
+
+      {% if tab == 'overview' %}
+        <div class="cards">
+          <div class="card"><div class="kpi-label">Bugün Okutulan Barkod</div><div class="kpi-val">{{ bugun_okutma }}</div></div>
+          <div class="card"><div class="kpi-label">Bugünkü Stok Girişleri</div><div class="kpi-val">{{ bugun_giris }}</div></div>
+          <div class="card"><div class="kpi-label">Bugünkü Stok Çıkışları</div><div class="kpi-val">{{ bugun_cikis }}</div></div>
+          <div class="card"><div class="kpi-label">Bugünkü Satış Adedi</div><div class="kpi-val">{{ bugun_satis_adedi }}</div></div>
+        </div>
+        <div class="card">
+          <h3 style="margin:0 0 12px">Son İşlemler (Satış, Giriş ve Çıkış)</h3>
+          <table><thead><tr><th>İşlem No</th><th>Tarih</th><th>Ürün</th><th>Tür</th><th>Miktar</th><th>Önceki</th><th>Sonraki</th></tr></thead><tbody>
+          {% for h in overview_islemler %}
+            <tr>
+              <td>{{ h.islem_no or h.referans_no or h.id }}</td>
+              <td>{{ h.olusturma_tarihi.strftime('%d.%m.%Y %H:%M') if h.olusturma_tarihi else '' }}</td>
+              <td>{{ h.urun_adi or '-' }}</td>
+              <td><span class="pill">{{ h.hareket_tipi }}</span></td>
+              <td>{{ h.miktar }}</td>
+              <td>{{ h.onceki_stok }}</td>
+              <td>{{ h.sonraki_stok }}</td>
+            </tr>
+          {% endfor %}
+          </tbody></table>
+        </div>
+
+      {% elif tab == 'products' %}
+        {% if print_mode %}
+          <div class="card">
+            <div class="top-bar no-print">
+              <h3>Ürün Listesi Yazdırma Ön İzlemesi ({{ urunler|length }} Ürün)</h3>
+              <div style="display:flex;gap:8px">
+                <a class="btn" href="{{ prefix }}?tab=products">Ürünlere Dön</a>
+                <button class="btn btn-pri" onclick="window.print()">Yazdır</button>
+              </div>
+            </div>
+            <table><thead><tr><th>Ürün Kodu</th><th>Ürün Adı</th><th>Barkod</th><th>Kategori</th><th>Alış Fiyatı</th><th>Satış Fiyatı</th><th>Mevcut Stok</th><th>Min. Stok</th><th>Durum</th></tr></thead><tbody>
+            {% for u in urunler %}
+              {% set crit = (u.stok_adedi or 0) <= (u.min_stok or 10) %}
+              <tr class="{{ 'row-crit' if crit else '' }}">
+                <td>{{ u.stok_kodu }}</td><td>{{ u.urun_adi }}</td><td>{{ u.barkod }}</td><td>{{ u.kategori }}</td>
+                <td>{{ '%.2f'|format(u.alis_fiyati or 0) }} ₺</td><td>{{ '%.2f'|format(u.liste_fiyati or 0) }} ₺</td>
+                <td>{{ u.stok_adedi }} {{ u.birim }}</td><td>{{ u.min_stok or 10 }}</td>
+                <td>{{ 'Aktif' if u.aktif is not false else 'Pasif' }}</td>
+              </tr>
+            {% endfor %}
+            </tbody></table>
+          </div>
+        {% else %}
+          <div class="top-bar">
+            <div style="display:flex;gap:8px">
+              <button class="btn" onclick="printSelected()">Yazdır</button>
+              <a class="btn" href="{{ prefix }}?tab=generate">Toplu Etiket</a>
+              <button class="btn" onclick="openExportModal()">Dışa Aktar</button>
+              <button class="btn btn-pri" onclick="document.getElementById('addProdModal').classList.add('open')">+ Yeni Ürün Ekle</button>
+            </div>
+          </div>
+          <div class="sel-bar">
+            <div><strong id="selCount">0</strong> ürün seçildi</div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button class="btn btn-pri" onclick="openExportModal('selected')">Seçilenleri Dışa Aktar</button>
+              <button class="btn" onclick="printSelected()">Seçili Listeyi Yazdır</button>
+              <a class="btn" href="{{ prefix }}?tab=generate">Seçili Etiketleri Yazdır</a>
+              <button class="btn" onclick="clearSelection()">Seçimi Temizle</button>
+            </div>
+          </div>
+          <form class="card filters" method="get">
+            <input type="hidden" name="tab" value="products">
+            <input type="text" name="q" value="{{ q }}" placeholder="Ürün adı, kodu veya barkod okutun..." style="flex:1;min-width:220px">
+            <select name="kategori">
+              <option value="">Tüm Kategoriler</option>
+              {% for k in kategoriler %}<option value="{{ k }}" {{ 'selected' if kat==k else '' }}>{{ k }}</option>{% endfor %}
+            </select>
+            <select name="durum">
+              <option value="">Tümü</option>
+              <option value="aktif" {{ 'selected' if durum_f=='aktif' else '' }}>Aktif</option>
+              <option value="pasif" {{ 'selected' if durum_f=='pasif' else '' }}>Pasif</option>
+            </select>
+            <label><input type="checkbox" name="kritik" value="1" {{ 'checked' if kritik_f else '' }}> Kritik Stok</label>
+            <button class="btn btn-pri" type="submit">Filtrele</button>
+          </form>
+          <div class="card">
+            <table><thead><tr>
+              <th><input type="checkbox" id="chkAll" onchange="toggleAll(this)"></th>
+              <th>Ürün</th><th>Barkod / Kod</th><th>Kategori</th><th>Alış / Satış</th><th>Stok</th><th>Durum</th>
+            </tr></thead><tbody>
+            {% for u in urunler %}
+              {% set crit = (u.stok_adedi or 0) <= (u.min_stok or 10) %}
+              <tr class="{{ 'row-crit' if crit else '' }}">
+                <td><input type="checkbox" class="row-chk" value="{{ u.id }}" onchange="updateSelCount()"></td>
+                <td><strong>{{ u.urun_adi }}</strong><div style="font-size:12px;color:var(--muted)">Birim: {{ u.birim }}</div></td>
+                <td><strong>{{ u.barkod }}</strong><div style="font-size:12px;color:var(--muted)">{{ u.stok_kodu }}</div></td>
+                <td>{{ u.kategori }}</td>
+                <td><div style="font-size:12px;color:var(--muted)">{{ '%.2f'|format(u.alis_fiyati or 0) }} ₺</div><strong>{{ '%.2f'|format(u.liste_fiyati or 0) }} ₺</strong></td>
+                <td><span class="pill {{ 'pill-err' if crit else 'pill-ok' }}">{{ u.stok_adedi }} {{ u.birim }}</span></td>
+                <td><span class="pill pill-ok">{{ 'Aktif' if u.aktif is not false else 'Pasif' }}</span></td>
+              </tr>
+            {% endfor %}
+            </tbody></table>
+          </div>
+        {% endif %}
+
+      {% elif tab == 'scan' %}
+        <div class="grid-2">
+          <div>
+            <div class="card" style="margin-bottom:16px">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+                <strong>Barkod Okutun</strong>
+                <div style="display:flex;gap:8px;align-items:center;font-size:12px">
+                  <button class="btn" type="button" id="btnSound">Ses Açık</button>
+                  <button class="btn" type="button" id="btnVib">Titreşim Açık</button>
+                  <label><input type="checkbox" id="chkAutoFocus" {{ 'checked' if ayar.otomatik_odak else '' }}> Otomatik Odak</label>
+                </div>
+              </div>
+              <div style="display:flex;gap:8px">
+                <input type="text" id="scanInput" placeholder="Barkod veya ürün kodu okutun..." style="flex:1" autofocus>
+                <button class="btn btn-pri" type="button" onclick="doLookup()">Okut / Ekle</button>
+                <button class="btn" type="button" onclick="openCam('scanInput')">Kamera</button>
+              </div>
+            </div>
+            <div class="card" id="lookupCard" style="display:none">
+              <div class="pill pill-ok" style="margin-bottom:10px">Ürün Doğrulandı</div>
+              <h3 id="lkName" style="margin:0 0 6px"></h3>
+              <div style="font-size:13px;color:var(--muted);margin-bottom:14px">
+                Ürün Kodu: <strong id="lkCode"></strong> &nbsp;|&nbsp; Barkod: <strong id="lkBarcode"></strong>
+              </div>
+              <div class="cards" style="grid-template-columns:repeat(3,1fr);margin-bottom:12px">
+                <div class="card"><div class="kpi-label">Mevcut Stok</div><div id="lkStock" style="font-size:20px;font-weight:700"></div></div>
+                <div class="card"><div class="kpi-label">Alış Fiyatı</div><div id="lkBuy" style="font-size:20px;font-weight:700"></div></div>
+                <div class="card"><div class="kpi-label">Satış Fiyatı</div><div id="lkSell" style="font-size:20px;font-weight:700"></div></div>
+              </div>
+              <div id="lkMove" style="font-size:13px;color:var(--muted)"></div>
+            </div>
+          </div>
+          <div class="card">
+            <h3 style="margin:0 0 12px">Son Okutmalar</h3>
+            {% for o in son_okutmalar %}
+              <div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--border);font-size:13px">
+                <div><strong>{{ o.barkod }}</strong><div style="color:var(--muted)">{{ o.urun_adi or 'Tanımsız Barkod' }}</div></div>
+                <span class="pill {{ 'pill-ok' if o.bulundu else 'pill-err' }}">{{ 'Bulundu' if o.bulundu else 'Yok' }}</span>
+              </div>
+            {% endfor %}
+          </div>
+        </div>
+
+      {% elif tab == 'generate' %}
+        <div class="grid-2">
+          <div class="card">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
+              <h3 style="margin:0">Hızlı Barkod & Etiket Oluşturucu</h3>
+              <button class="btn btn-pri" type="button" onclick="autoGenBarcode()">+ Otomatik Dahili Barkod Üret</button>
+            </div>
+            <div class="filters">
+              <select id="genProd" style="flex:1" onchange="syncGenProd()">
+                {% for u in urunler %}
+                  <option value="{{ u.barkod }}" data-name="{{ u.urun_adi }}" data-price="{{ '%.2f'|format(u.liste_fiyati or 0) }}">{{ u.urun_adi }} ({{ u.stok_kodu }} — {{ u.barkod }})</option>
+                {% endfor %}
+              </select>
+            </div>
+            <div class="filters">
+              <select id="genStd">
+                <option value="CODE128">Code 128 (Dahili / Genel)</option>
+                <option value="EAN13">EAN-13</option>
+              </select>
+              <input type="text" id="genCode" value="{{ urunler[0].barkod if urunler else 'SP-100006' }}" style="flex:1" oninput="renderLabels()">
+            </div>
+            <div class="filters">
+              <select id="genSize" onchange="renderLabels()">
+                <option value="50x30">50 × 30 mm (Standart Raf Etiketi)</option>
+                <option value="60x40">60 × 40 mm</option>
+              </select>
+              <select id="genThick" onchange="renderLabels()">
+                <option value="2px">Standart</option>
+                <option value="3px" selected>Ekstra Kalın (Kolay Okuma)</option>
+              </select>
+              <input type="number" id="genCount" value="6" min="1" max="48" style="width:80px" oninput="renderLabels()">
+              {% for n in [1,6,12,24] %}<button class="btn" type="button" onclick="setLabelCount({{ n }})">{{ n }}</button>{% endfor %}
+            </div>
+            <div class="filters">
+              <label><input type="checkbox" id="chkShowName" checked onchange="renderLabels()"> Ürün adını etikette göster</label>
+              <label><input type="checkbox" id="chkShowPrice" checked onchange="renderLabels()"> Satış fiyatını etikette göster</label>
+            </div>
+            <div style="display:flex;gap:8px">
+              <button class="btn btn-pri" type="button" onclick="window.print()">Tarayıcıdan Yazdır</button>
+              <button class="btn" type="button" onclick="window.print()">PDF İndir</button>
+            </div>
+          </div>
+          <div class="card">
+            <h3 style="margin:0 0 12px">Canlı Etiket Ön İzlemesi</h3>
+            <div id="liveLabel"></div>
+          </div>
+        </div>
+        <div class="card" style="margin-top:16px">
+          <h3 style="margin:0 0 12px">Yazdırılacak Etiket Önizleme Listesi</h3>
+          <div id="labelGrid" style="display:flex;flex-wrap:wrap;gap:12px"></div>
+        </div>
+
+      {% elif tab in ['stock-in', 'stock-out'] %}
+        {% set is_in = (tab == 'stock-in') %}
+        <div class="card" style="margin-bottom:18px">
+          <h3 style="margin:0 0 12px">{{ 'Stok Girişi' if is_in else 'Stok Çıkışı' }}</h3>
+          <div class="filters">
+            <input type="text" id="mvCode" placeholder="Barkod veya ürün kodu..." style="flex:2">
+            <input type="number" id="mvQty" value="1" min="1" style="width:110px">
+            <input type="text" id="mvNote" placeholder="Açıklama (opsiyonel)" style="flex:1">
+            <button class="btn" type="button" onclick="openCam('mvCode')">Okut</button>
+            <button class="btn btn-pri" type="button" onclick="submitMove('{{ 'GIRIS' if is_in else 'CIKIS' }}')">{{ 'Giriş Kaydet' if is_in else 'Çıkış Kaydet' }}</button>
+          </div>
+          <div id="mvMsg" style="font-size:13px"></div>
+        </div>
+        <div class="card">
+          <h3 style="margin:0 0 12px">{{ 'Son Stok Girişleri' if is_in else 'Son Stok Çıkışları' }}</h3>
+          <table><thead><tr><th>İşlem No</th><th>Tarih</th><th>Ürün</th><th>Barkod</th><th>Miktar</th><th>Önceki</th><th>Sonraki</th><th>Kullanıcı</th></tr></thead><tbody>
+          {% for h in (son_girisler if is_in else son_cikislar) %}
+            <tr>
+              <td>{{ h.islem_no or h.referans_no }}</td>
+              <td>{{ h.olusturma_tarihi.strftime('%d.%m.%Y %H:%M') if h.olusturma_tarihi else '' }}</td>
+              <td>{{ h.urun_adi }}</td><td>{{ h.barkod }}</td><td>{{ h.miktar }}</td>
+              <td>{{ h.onceki_stok }}</td><td>{{ h.sonraki_stok }}</td><td>{{ h.kullanici }}</td>
+            </tr>
+          {% endfor %}
+          </tbody></table>
+        </div>
+
+      {% elif tab == 'sales' %}
+        <div class="card" style="margin-bottom:16px">
+          <div class="filters" style="margin:0">
+            <input type="text" id="saleInput" placeholder="Satış için ürün barkodunu okutun..." style="flex:1">
+            <button class="btn btn-pri" type="button" onclick="addSaleItem()">Okut / Ekle</button>
+            <button class="btn" type="button" onclick="openCam('saleInput')">Kamera</button>
+          </div>
+        </div>
+        <div class="grid-2" style="margin-bottom:18px">
+          <div class="card">
+            <h3 style="margin:0 0 12px">Satış Sepeti (<span id="cartCount">0</span> kalem)</h3>
+            <table><thead><tr><th>Ürün</th><th>Birim Fiyat</th><th>Miktar</th><th>Tutar</th><th>Kaldır</th></tr></thead><tbody id="cartBody"></tbody></table>
+          </div>
+          <div class="card">
+            <div style="display:flex;justify-content:space-between;align-items:center"><strong>Satış Özeti</strong><span class="pill">Kasa</span></div>
+            <div style="margin-top:12px;font-size:13px">Toplam Ürün Miktarı: <strong id="cartQty">0</strong></div>
+            <div style="font-size:24px;font-weight:800;margin:8px 0 14px;color:var(--pri)"><span id="cartTotal">0,00</span> ₺</div>
+            <div style="display:flex;gap:8px;margin-bottom:10px">
+              <button class="btn btn-pri" type="button" id="payCash" onclick="setPay('Nakit')" style="flex:1">Nakit</button>
+              <button class="btn" type="button" id="payCard" onclick="setPay('Kredi Kartı')" style="flex:1">Kredi Kartı</button>
+            </div>
+            <input type="text" id="saleNote" placeholder="Kasa açıklaması..." style="width:100%;margin-bottom:10px">
+            <button class="btn btn-pri" type="button" onclick="completeSale()" style="width:100%;justify-content:center">Satışı Tamamla</button>
+          </div>
+        </div>
+        <div class="card">
+          <div class="top-bar">
+            <h3 style="margin:0">Son Satış Fişleri</h3>
+            <button class="btn" type="button" onclick="window.print()">Satış Raporu PDF</button>
+          </div>
+          <table><thead><tr><th>Fiş No</th><th>Ödeme</th><th>Kalem / Miktar</th><th>Toplam Tutar</th><th>Tarih</th><th>Fiş</th></tr></thead><tbody>
+          {% for f in satis_fisleri %}
+            <tr>
+              <td><strong>{{ f.fis_no }}</strong></td>
+              <td>{{ f.odeme_turu }}</td>
+              <td>{{ f.kalem_sayisi }} kalem ({{ f.toplam_miktar }})</td>
+              <td><strong>{{ '%.2f'|format(f.genel_toplam or 0) }} ₺</strong></td>
+              <td>{{ f.olusturma_tarihi.strftime('%d.%m.%Y %H:%M') if f.olusturma_tarihi else '' }}</td>
+              <td><a href="{{ prefix }}/sales/{{ f.id }}/receipt">Yazdır / Gör</a></td>
+            </tr>
+          {% endfor %}
+          </tbody></table>
+        </div>
+
+      {% elif tab == 'counts' %}
+        {% if aktif_sayim %}
+          <div class="card" style="margin-bottom:16px">
+            <div class="top-bar">
+              <div>
+                <h3 style="margin:0">{{ aktif_sayim.sayim_no }} <span class="pill pill-warn">{{ aktif_sayim.durum }}</span></h3>
+                <div style="font-size:12px;color:var(--muted)">Oluşturan: {{ aktif_sayim.baslatan }}</div>
+              </div>
+              <div style="display:flex;gap:8px">
+                <button class="btn" type="button" onclick="window.print()">Fark Raporu PDF</button>
+                <a class="btn" href="{{ prefix }}?tab=counts">Listeye Dön</a>
+              </div>
+            </div>
+            <div class="filters">
+              <input type="text" id="cntInput" placeholder="Sayılan ürünün barkodunu okutun..." style="flex:1">
+              <button class="btn btn-pri" type="button" onclick="addCountItem({{ aktif_sayim.id }})">Okut / Ekle</button>
+              <button class="btn" type="button" onclick="openCam('cntInput')">Kamera</button>
+            </div>
+          </div>
+          <div class="card">
+            <table><thead><tr><th>Ürün Adı</th><th>Barkod</th><th>Sistem Stoğu</th><th>Sayılan Stok</th><th>Eksik</th><th>Fazla</th><th>Durum</th><th>İşlem</th></tr></thead><tbody>
+            {% for k in sayim_kalemleri %}
+              {% set diff = (k.sayilan_stok or 0) - (k.sistem_stok or 0) %}
+              <tr>
+                <td><strong>{{ k.urun_adi }}</strong><div style="font-size:12px;color:var(--muted)">{{ k.stok_kodu }}</div></td>
+                <td>{{ k.barkod }}</td>
+                <td>{{ k.sistem_stok }}</td>
+                <td><input type="number" value="{{ k.sayilan_stok }}" style="width:80px" onchange="updateCountQty({{ aktif_sayim.id }}, {{ k.id }}, this.value)"></td>
+                <td style="color:#dc2626;font-weight:700">{{ -diff if diff < 0 else '-' }}</td>
+                <td style="color:#166534;font-weight:700">{{ diff if diff > 0 else '-' }}</td>
+                <td><span class="pill {{ 'pill-ok' if diff==0 else ('pill-err' if diff<0 else 'pill-warn') }}">{{ 'Eşleşen' if diff==0 else ('Eksik' if diff<0 else 'Fazla') }}</span></td>
+                <td><button class="btn btn-danger" type="button" onclick="deleteCountItem({{ aktif_sayim.id }}, {{ k.id }})">Sil</button></td>
+              </tr>
+            {% endfor %}
+            </tbody></table>
+            <div style="margin-top:16px;text-align:right">
+              <button class="btn btn-pri" type="button" onclick="finishCount({{ aktif_sayim.id }})">Sayımı Tamamla & Fark Raporu Oluştur</button>
+            </div>
+          </div>
+        {% else %}
+          <div class="card" style="margin-bottom:16px">
+            <h3 style="margin:0 0 8px">Yeni Fiziksel Sayım Oturumu Başlat</h3>
+            <div class="filters" style="margin:0">
+              <input type="text" id="cntDesc" placeholder="Sayım açıklaması (opsiyonel)" style="flex:1">
+              <button class="btn btn-pri" type="button" onclick="startCount()">+ Yeni Sayım Başlat</button>
+            </div>
+          </div>
+          <div class="card">
+            <div class="top-bar">
+              <h3 style="margin:0">Sayım Oturumları</h3>
+              <div style="display:flex;gap:8px">
+                <button class="btn" type="button" onclick="window.print()">Sayım Raporu PDF</button>
+                <button class="btn" type="button" onclick="window.print()">Sayım Farkları PDF</button>
+              </div>
+            </div>
+            <table><thead><tr><th>Sayım No</th><th>Durum</th><th>Başlatan</th><th>Onaylayan</th><th>Tarih</th><th>İşlem</th></tr></thead><tbody>
+            {% for s in sayim_oturumlari %}
+              <tr>
+                <td><strong>{{ s.sayim_no }}</strong></td>
+                <td><span class="pill {{ 'pill-ok' if s.durum=='tamamlandi' else 'pill-warn' }}">{{ 'Tamamlandı' if s.durum=='tamamlandi' else 'Sayım Devam Ediyor' }}</span></td>
+                <td>{{ s.baslatan }}</td><td>{{ s.onaylayan or '-' }}</td>
+                <td>{{ s.olusturma_tarihi.strftime('%d.%m.%Y %H:%M') if s.olusturma_tarihi else '' }}</td>
+                <td><a class="btn btn-pri" href="{{ prefix }}?tab=counts&sayim_id={{ s.id }}">{{ 'Fark Raporunu Gör' if s.durum=='tamamlandi' else 'Sayıma Devam Et' }}</a></td>
+              </tr>
+            {% endfor %}
+            </tbody></table>
+          </div>
+        {% endif %}
+
+      {% elif tab == 'history' %}
+        <div class="card">
+          <div class="top-bar">
+            <h3 style="margin:0">Stok ve Barkod İşlem Geçmişi</h3>
+            <div style="display:flex;gap:8px">
+              <button class="btn" type="button" onclick="exportHistoryCsv()">CSV</button>
+              <button class="btn" type="button" onclick="window.print()">PDF</button>
+              <button class="btn" type="button" onclick="window.print()">Yazdır</button>
+            </div>
+          </div>
+          <table><thead><tr><th>İşlem No</th><th>Tarih ve Saat</th><th>Ürün Adı</th><th>Barkod</th><th>İşlem Türü</th><th>Miktar</th><th>Önceki Stok</th><th>Sonraki Stok</th><th>Kullanıcı</th><th>Açıklama</th></tr></thead><tbody>
+          {% for h in hareketler %}
+            <tr>
+              <td>{{ h.islem_no or h.referans_no }}</td>
+              <td>{{ h.olusturma_tarihi.strftime('%d.%m.%Y %H:%M:%S') if h.olusturma_tarihi else '' }}</td>
+              <td><strong>{{ h.urun_adi or '-' }}</strong></td>
+              <td>{{ h.barkod or '-' }}</td>
+              <td><span class="pill">{{ h.hareket_tipi }}</span></td>
+              <td>{{ h.miktar }}</td><td>{{ h.onceki_stok }}</td><td>{{ h.sonraki_stok }}</td>
+              <td>{{ h.kullanici }}</td><td>{{ h.aciklama or '' }}</td>
+            </tr>
+          {% endfor %}
+          </tbody></table>
+        </div>
+
+      {% elif tab == 'logo-queue' %}
+        <div class="card">
+          <div class="top-bar">
+            <div style="display:flex;gap:8px;align-items:center">
+              <h3 style="margin:0">Logo Kuyruğu</h3>
+              <a class="btn {{ 'btn-pri' if not queue_durum else '' }}" href="{{ prefix }}?tab=logo-queue">Tümü</a>
+              <a class="btn {{ 'btn-pri' if queue_durum=='bekliyor' else '' }}" href="{{ prefix }}?tab=logo-queue&queue_durum=bekliyor">Bekliyor</a>
+              <a class="btn {{ 'btn-pri' if queue_durum=='aktarildi' else '' }}" href="{{ prefix }}?tab=logo-queue&queue_durum=aktarildi">Aktarıldı</a>
+              <a class="btn {{ 'btn-pri' if queue_durum=='hatali' else '' }}" href="{{ prefix }}?tab=logo-queue&queue_durum=hatali">Hatalı</a>
+            </div>
+            <div style="display:flex;gap:8px">
+              <button class="btn btn-pri" type="button" onclick="transferQueue(false)">Seçileni Aktar</button>
+              <button class="btn" type="button" onclick="transferQueue(true)">Tümünü Aktar</button>
+            </div>
+          </div>
+          <table><thead><tr><th><input type="checkbox" onclick="toggleQueueAll(this)"></th><th>ID</th><th>İşlem Tipi</th><th>Kaynak</th><th>Durum</th><th>Deneme</th><th>Tarih</th><th>Aksiyon</th></tr></thead><tbody>
+          {% for q in logo_kuyrugu %}
+            <tr>
+              <td><input type="checkbox" class="q-chk" value="{{ q.id }}"></td>
+              <td>{{ q.id }}</td>
+              <td><strong>{{ q.islem_tipi }}</strong></td>
+              <td>{{ q.kaynak_tablo }} #{{ q.kaynak_id }}</td>
+              <td><span class="pill {{ 'pill-ok' if q.durum=='aktarildi' else ('pill-err' if q.durum=='hatali' else 'pill-warn') }}">{{ q.durum }}</span></td>
+              <td>{{ q.deneme_sayisi or 0 }}</td>
+              <td>{{ q.olusturma_tarihi }}</td>
+              <td style="display:flex;gap:6px">
+                <button class="btn btn-pri" type="button" onclick="transferQueue(false, [{{ q.id }}])">Aktar</button>
+                <button class="btn" type="button" onclick="retryQueue([{{ q.id }}])">Tekrar Dene</button>
+              </td>
+            </tr>
+          {% endfor %}
+          </tbody></table>
+        </div>
+
+      {% elif tab == 'settings' %}
+        <div class="grid-2">
+          <form class="card" method="post">
+            <input type="hidden" name="action" value="save_settings">
+            <h3 style="margin:0 0 14px">Genel İşletme ve Barkod Ayarları</h3>
+            {% if request.args.get('saved') %}<div class="pill pill-ok" style="margin-bottom:12px">Ayarlar kaydedildi.</div>{% endif %}
+            <div style="display:grid;gap:12px">
+              <label>İşletme Adı (Fiş ve Etiketlerde Görünür)<br><input name="isletme_adi" value="{{ ayar.isletme_adi }}" style="width:100%"></label>
+              <div class="filters" style="margin:0">
+                <label style="flex:1">Telefon<br><input name="telefon" value="{{ ayar.telefon }}" style="width:100%"></label>
+                <label style="flex:1">Adres<br><input name="adres" value="{{ ayar.adres }}" style="width:100%"></label>
+              </div>
+              <div class="filters" style="margin:0">
+                <label style="flex:1">Varsayılan Barkod Standardı<br>
+                  <select name="varsayilan_standart" style="width:100%">
+                    <option value="CODE128" {{ 'selected' if ayar.varsayilan_standart=='CODE128' else '' }}>Code 128</option>
+                    <option value="EAN13" {{ 'selected' if ayar.varsayilan_standart=='EAN13' else '' }}>EAN-13</option>
+                  </select>
+                </label>
+                <label style="flex:1">Varsayılan Etiket Boyutu<br>
+                  <select name="varsayilan_etiket_boyutu" style="width:100%">
+                    <option value="50x30" {{ 'selected' if ayar.varsayilan_etiket_boyutu=='50x30' else '' }}>50 × 30 mm</option>
+                    <option value="60x40" {{ 'selected' if ayar.varsayilan_etiket_boyutu=='60x40' else '' }}>60 × 40 mm</option>
+                  </select>
+                </label>
+              </div>
+              <label>Fiş Alt Bilgisi<br><input name="fis_alt_bilgisi" value="{{ ayar.fis_alt_bilgisi }}" style="width:100%"></label>
+              <label><input type="checkbox" name="demo_fis_etiketi" value="1" {{ 'checked' if ayar.demo_fis_etiketi else '' }}> Fiş üstünde "SATIŞ FİŞİ — MALİ DEĞERİ YOKTUR" bandı göster</label>
+              <label><input type="checkbox" name="ses_uyari" value="1" {{ 'checked' if ayar.ses_uyari else '' }}> Barkod okutmada sesli uyarı çalsın</label>
+              <label><input type="checkbox" name="titresim_uyari" value="1" {{ 'checked' if ayar.titresim_uyari else '' }}> Mobil cihazlarda kısa titreşim uyarısı verilsin</label>
+              <label><input type="checkbox" name="otomatik_odak" value="1" {{ 'checked' if ayar.otomatik_odak else '' }}> Barkod giriş alanına otomatik odaklanılsın</label>
+              <button class="btn btn-pri" type="submit">Ayarları Kaydet</button>
+            </div>
+          </form>
+          <div class="card">
+            <h3 style="margin:0 0 8px">A4 Test Barkod Sayfası</h3>
+            <p style="font-size:13px;color:var(--muted)">Mevcut ürünlerin barkodlarını tek sayfada yazdırıp kamera/HID test edin.</p>
+            <button class="btn" type="button" onclick="window.print()">A4 Test Sayfasını Aç / Yazdır</button>
+          </div>
+        </div>
+      {% endif %}
+
+      <!-- Dışa Aktarma Modalı -->
+      <div class="modal-backdrop" id="exportModal">
+        <div class="modal">
+          <div class="top-bar"><h3 style="margin:0">Ürün Dışa Aktarma Merkezi</h3><button class="btn" onclick="closeExportModal()">X</button></div>
+          <div style="font-size:12px;color:var(--muted);margin-bottom:6px">1. DOSYA FORMATI</div>
+          <div style="display:flex;gap:8px;margin-bottom:14px">
+            <button class="btn btn-pri" type="button" data-fmt="xlsx" onclick="pickFmt(this)">Excel (.xlsx / CSV)</button>
+            <button class="btn" type="button" data-fmt="xml" onclick="pickFmt(this)">XML (.xml)</button>
+            <button class="btn" type="button" data-fmt="pdf" onclick="pickFmt(this)">PDF (.pdf)</button>
+            <button class="btn" type="button" data-fmt="csv" onclick="pickFmt(this)">CSV (.csv)</button>
+          </div>
+          <div style="font-size:12px;color:var(--muted);margin-bottom:6px">2. DIŞA AKTARMA KAPSAMI</div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:14px">
+            <label class="btn"><input type="radio" name="expScope" value="all"> Tüm ürünleri dışa aktar</label>
+            <label class="btn"><input type="radio" name="expScope" value="selected" checked> Seçili ürünler (<span id="expSelCount">0</span>)</label>
+            <label class="btn"><input type="radio" name="expScope" value="filtered"> Filtrelenen ürünler</label>
+            <label class="btn"><input type="radio" name="expScope" value="low_stock"> Kritik stok seviyesindeki ürünler</label>
+          </div>
+          <div style="font-size:12px;color:var(--muted);margin-bottom:6px">3. DIŞA AKTARILACAK SÜTUNLAR</div>
+          <div class="col-grid">
+            <label><input type="checkbox" class="exp-col" value="urun_adi" checked> Ürün Adı</label>
+            <label><input type="checkbox" class="exp-col" value="stok_kodu" checked> Ürün Kodu</label>
+            <label><input type="checkbox" class="exp-col" value="barkod" checked> Barkod Numarası</label>
+            <label><input type="checkbox" class="exp-col" value="kategori" checked> Kategori</label>
+            <label><input type="checkbox" class="exp-col" value="birim" checked> Birim</label>
+            <label><input type="checkbox" class="exp-col" value="stok_adedi" checked> Mevcut Stok</label>
+            <label><input type="checkbox" class="exp-col" value="min_stok" checked> Minimum Stok</label>
+            <label><input type="checkbox" class="exp-col" value="alis_fiyati" checked> Alış Fiyatı</label>
+            <label><input type="checkbox" class="exp-col" value="liste_fiyati" checked> Satış Fiyatı</label>
+            <label><input type="checkbox" class="exp-col" value="aktif" checked> Ürün Durumu</label>
+          </div>
+          <div style="display:flex;justify-content:flex-end;gap:8px">
+            <button class="btn" type="button" onclick="closeExportModal()">Vazgeç</button>
+            <button class="btn btn-pri" type="button" onclick="runExport()">İndir / Oluştur</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Yeni Ürün Modalı -->
+      <div class="modal-backdrop" id="addProdModal">
+        <form class="modal" method="post">
+          <input type="hidden" name="action" value="add_product">
+          <div class="top-bar"><h3 style="margin:0">Yeni Ürün Ekle</h3><button class="btn" type="button" onclick="document.getElementById('addProdModal').classList.remove('open')">X</button></div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+            <input name="stok_kodu" placeholder="Ürün Kodu (örn: DZG-101)" required>
+            <input name="barkod" placeholder="Barkod (boşsa kod kullanılır)">
+            <input name="urun_adi" placeholder="Ürün Adı" required style="grid-column:1/-1">
+            <input name="kategori" placeholder="Kategori" value="Genel">
+            <input name="birim" placeholder="Birim" value="Adet">
+            <input name="alis_fiyati" type="number" step="0.01" placeholder="Alış Fiyatı">
+            <input name="liste_fiyati" type="number" step="0.01" placeholder="Satış Fiyatı">
+            <input name="stok_adedi" type="number" placeholder="Mevcut Stok" value="0">
+            <input name="min_stok" type="number" placeholder="Min. Stok" value="10">
+          </div>
+          <div style="margin-top:14px;text-align:right"><button class="btn btn-pri" type="submit">Kaydet</button></div>
+        </form>
+      </div>
+
+      <!-- Arka Kamera Barkod Okuyucu Modalı -->
+      <div class="modal-backdrop" id="camModal">
+        <div class="modal" style="max-width:460px">
+          <div class="top-bar"><h3 style="margin:0">Arka Kamera Barkod Okuyucu</h3><button class="btn" type="button" onclick="closeCam()">Kapat</button></div>
+          <video id="camVideo" autoplay playsinline style="width:100%;border-radius:10px;background:#000"></video>
+          <div id="camStatus" style="font-size:12px;color:var(--muted);margin-top:8px">Kamera başlatılıyor...</div>
+        </div>
+      </div>
+    </main>
+
+    <script>
+      const PREFIX = "{{ prefix }}";
+      let expFormat = "xlsx";
+      let cart = [];
+      let payType = "Nakit";
+      let camStream = null, camTimer = null, camTargetId = null;
+
+      function getSelectedIds(){ return [...document.querySelectorAll('.row-chk:checked')].map(c=>Number(c.value)); }
+      function updateSelCount(){ document.getElementById('selCount').textContent = getSelectedIds().length; }
+      function toggleAll(el){ document.querySelectorAll('.row-chk').forEach(c=>c.checked=el.checked); updateSelCount(); }
+      function clearSelection(){ document.querySelectorAll('.row-chk,#chkAll').forEach(c=>c.checked=false); updateSelCount(); }
+      function printSelected(){
+        const ids = getSelectedIds();
+        const url = new URL(window.location.origin + PREFIX);
+        url.searchParams.set('tab','products');
+        url.searchParams.set('print_mode','1');
+        if(ids.length) url.searchParams.set('ids', ids.join(','));
+        window.location.href = url.toString();
+      }
+      function openExportModal(scope){
+        const n = getSelectedIds().length;
+        document.getElementById('expSelCount').textContent = n;
+        if(scope){ const r = document.querySelector(`input[name="expScope"][value="${scope}"]`); if(r) r.checked = true; }
+        document.getElementById('exportModal').classList.add('open');
+      }
+      function closeExportModal(){ document.getElementById('exportModal').classList.remove('open'); }
+      function pickFmt(btn){ expFormat = btn.dataset.fmt; document.querySelectorAll('#exportModal [data-fmt]').forEach(b=>b.classList.remove('btn-pri')); btn.classList.add('btn-pri'); }
+      async function runExport(){
+        if(expFormat === 'pdf'){ closeExportModal(); window.print(); return; }
+        const scope = document.querySelector('input[name="expScope"]:checked')?.value || 'selected';
+        const columns = [...document.querySelectorAll('.exp-col:checked')].map(c=>c.value);
+        const res = await fetch(`${PREFIX}/api/export`, {
+          method:'POST', headers:{'Content-Type':'application/json'},
+          body: JSON.stringify({format: expFormat, scope, ids: getSelectedIds(), columns})
+        });
+        const blob = await res.blob();
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = expFormat === 'xml' ? 'urunler.xml' : 'urunler.csv';
+        a.click();
+        closeExportModal();
+      }
+
+      async function doLookup(){
+        const kod = document.getElementById('scanInput').value.trim();
+        if(!kod) return;
+        const r = await fetch(`${PREFIX}/api/lookup?kod=${encodeURIComponent(kod)}&record=1`);
+        const d = await r.json();
+        if(!d.found){ alert('Tanımsız Barkod: ' + kod); return; }
+        document.getElementById('lookupCard').style.display = 'block';
+        document.getElementById('lkName').textContent = d.urun.urun_adi;
+        document.getElementById('lkCode').textContent = d.urun.stok_kodu;
+        document.getElementById('lkBarcode').textContent = d.urun.barkod;
+        document.getElementById('lkStock').textContent = `${d.urun.stok_adedi} ${d.urun.birim}`;
+        document.getElementById('lkBuy').textContent = `${Number(d.urun.alis_fiyati).toFixed(2)} ₺`;
+        document.getElementById('lkSell').textContent = `${Number(d.urun.liste_fiyati).toFixed(2)} ₺`;
+        if(d.son_hareket) document.getElementById('lkMove').textContent = `Son Stok Hareketi: ${d.son_hareket.hareket_tipi} — ${d.son_hareket.miktar} (${d.son_hareket.kullanici})`;
+        setTimeout(()=>location.reload(), 600);
+      }
+
+      function syncGenProd(){
+        const sel = document.getElementById('genProd');
+        if(sel && sel.value){ document.getElementById('genCode').value = sel.value; renderLabels(); }
+      }
+      function autoGenBarcode(){
+        document.getElementById('genCode').value = 'SP-' + Math.random().toString(16).slice(2,8).toUpperCase();
+        renderLabels();
+      }
+      function setLabelCount(n){ document.getElementById('genCount').value = n; renderLabels(); }
+      function renderLabels(){
+        const grid = document.getElementById('labelGrid');
+        const live = document.getElementById('liveLabel');
+        if(!grid || !live) return;
+        const sel = document.getElementById('genProd');
+        const opt = sel?.selectedOptions?.[0];
+        const name = opt?.dataset?.name || 'Ürün';
+        const price = opt?.dataset?.price || '0.00';
+        const code = document.getElementById('genCode').value || 'SP-000000';
+        const count = Math.min(48, Math.max(1, Number(document.getElementById('genCount').value || 1)));
+        const showName = document.getElementById('chkShowName').checked;
+        const showPrice = document.getElementById('chkShowPrice').checked;
+        const cardHtml = `<div class="label-preview">
+          ${showName ? `<div style="font-weight:700;font-size:13px">${name}</div>` : ''}
+          <div class="bars"></div>
+          <div style="font-size:11px;letter-spacing:1px">${code}</div>
+          ${showPrice ? `<div style="font-weight:800;margin-top:4px">${price} ₺</div>` : ''}
+        </div>`;
+        live.innerHTML = cardHtml;
+        grid.innerHTML = cardHtml.repeat(count);
+      }
+      renderLabels();
+
+      async function submitMove(yon){
+        const kod = document.getElementById('mvCode').value.trim();
+        const miktar = Number(document.getElementById('mvQty').value || 1);
+        const aciklama = document.getElementById('mvNote').value.trim();
+        const r = await fetch(`${PREFIX}/api/stok-hareket`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({yon,kod,miktar,aciklama})});
+        const d = await r.json();
+        document.getElementById('mvMsg').textContent = d.ok ? `Tamamlandı (${d.islem_no}): ${d.urun_adi} — ${d.onceki_stok} → ${d.sonraki_stok}` : d.mesaj;
+        if(d.ok) setTimeout(()=>location.reload(), 600);
+      }
+
+      function setPay(t){ payType = t; document.getElementById('payCash').classList.toggle('btn-pri', t==='Nakit'); document.getElementById('payCard').classList.toggle('btn-pri', t!=='Nakit'); }
+      function renderCart(){
+        const body = document.getElementById('cartBody'); if(!body) return;
+        let qty = 0, total = 0;
+        body.innerHTML = cart.map((item,i)=>{
+          const line = item.birim_fiyat * item.miktar; qty += item.miktar; total += line;
+          return `<tr><td>${item.urun_adi}</td><td>${item.birim_fiyat.toFixed(2)} ₺</td><td>${item.miktar}</td><td>${line.toFixed(2)} ₺</td><td><button class="btn" onclick="cart.splice(${i},1);renderCart()">X</button></td></tr>`;
+        }).join('') || '<tr><td colspan="5" style="text-align:center;color:#64748b">Sepet boş.</td></tr>';
+        document.getElementById('cartCount').textContent = cart.length;
+        document.getElementById('cartQty').textContent = qty;
+        document.getElementById('cartTotal').textContent = total.toFixed(2).replace('.',',');
+      }
+      async function addSaleItem(){
+        const kod = document.getElementById('saleInput').value.trim(); if(!kod) return;
+        const r = await fetch(`${PREFIX}/api/lookup?kod=${encodeURIComponent(kod)}`);
+        const d = await r.json(); if(!d.found){ alert('Ürün bulunamadı'); return; }
+        const ex = cart.find(x=>x.barkod===d.urun.barkod);
+        if(ex) ex.miktar += 1;
+        else cart.push({barkod:d.urun.barkod, urun_adi:d.urun.urun_adi, birim_fiyat:Number(d.urun.liste_fiyati||0), miktar:1});
+        document.getElementById('saleInput').value = '';
+        renderCart();
+      }
+      async function completeSale(){
+        if(!cart.length) return alert('Sepet boş.');
+        const r = await fetch(`${PREFIX}/api/satis-tamamla`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({odeme_turu:payType, notlar:document.getElementById('saleNote').value, kalemler:cart})});
+        const d = await r.json();
+        if(!d.ok) return alert(d.mesaj);
+        window.location.href = `${PREFIX}/sales/${d.fis_id}/receipt`;
+      }
+      renderCart();
+
+      async function startCount(){
+        const r = await fetch(`${PREFIX}/api/sayim/baslat`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({aciklama:document.getElementById('cntDesc').value})});
+        const d = await r.json();
+        if(d.ok) window.location.href = `${PREFIX}?tab=counts&sayim_id=${d.id}`;
+      }
+      async function addCountItem(sid){
+        const kod = document.getElementById('cntInput').value.trim(); if(!kod) return;
+        const r = await fetch(`${PREFIX}/api/sayim/${sid}/okut`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({kod,adet:1})});
+        const d = await r.json(); if(!d.ok) return alert(d.mesaj);
+        location.reload();
+      }
+      async function updateCountQty(sid,kid,val){ await fetch(`${PREFIX}/api/sayim/${sid}/kalem/${kid}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sayilan_stok:Number(val)})}); location.reload(); }
+      async function deleteCountItem(sid,kid){ await fetch(`${PREFIX}/api/sayim/${sid}/kalem/${kid}`,{method:'DELETE'}); location.reload(); }
+      async function finishCount(sid){
+        const r = await fetch(`${PREFIX}/api/sayim/${sid}/tamamla`, {method:'POST'});
+        const d = await r.json(); if(!d.ok) return alert(d.mesaj);
+        alert(`Sayım tamamlandı. Fark sayısı: ${d.fark_sayisi}`);
+        window.location.href = `${PREFIX}?tab=counts`;
+      }
+
+      function toggleQueueAll(el){ document.querySelectorAll('.q-chk').forEach(c=>c.checked=el.checked); }
+      async function transferQueue(all, explicitIds){
+        const ids = explicitIds || [...document.querySelectorAll('.q-chk:checked')].map(c=>Number(c.value));
+        const r = await fetch(`${PREFIX}/api/logo-queue/transfer`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({all, ids})});
+        const d = await r.json(); if(!d.ok) return alert(d.mesaj);
+        location.reload();
+      }
+      async function retryQueue(ids){
+        const r = await fetch(`${PREFIX}/api/logo-queue/retry`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ids})});
+        const d = await r.json(); if(!d.ok) return alert(d.mesaj);
+        location.reload();
+      }
+
+      function exportHistoryCsv(){
+        const rows = [...document.querySelectorAll('table tr')].map(tr=>[...tr.children].map(td=>`"${td.innerText.replace(/"/g,'""')}"`).join(';'));
+        const blob = new Blob(['\ufeff'+rows.join('\n')], {type:'text/csv;charset=utf-8;'});
+        const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'islem_gecmisi.csv'; a.click();
+      }
+
+      async function openCam(targetId){
+        camTargetId = targetId;
+        document.getElementById('camModal').classList.add('open');
+        const video = document.getElementById('camVideo');
+        try{
+          camStream = await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'}}});
+          video.srcObject = camStream;
+          const hasDetector = 'BarcodeDetector' in window;
+          const detector = hasDetector ? new BarcodeDetector({formats:['code_128','ean_13','ean_8','qr_code','code_39']}) : null;
+          document.getElementById('camStatus').textContent = hasDetector ? 'Arka kamera aktif, barkod aranıyor...' : 'Kamera açık; tarayıcı BarcodeDetector desteklemiyorsa manuel okutun.';
+          if(detector){
+            camTimer = setInterval(async()=>{
+              try{
+                const codes = await detector.detect(video);
+                if(codes.length){
+                  document.getElementById(camTargetId).value = codes[0].rawValue;
+                  closeCam();
+                }
+              }catch(_){}
+            }, 350);
+          }
+        }catch(e){
+          document.getElementById('camStatus').textContent = 'Kamera açılamadı: ' + e.message;
+        }
+      }
+      function closeCam(){
+        if(camTimer) clearInterval(camTimer);
+        if(camStream) camStream.getTracks().forEach(t=>t.stop());
+        camStream = null; camTimer = null;
+        document.getElementById('camModal').classList.remove('open');
+      }
+    </script></body></html>
+    """
+    return render_template_string(
+        template,
+        prefix=PANEL_PREFIX,
+        tab=tab,
+        ayar=ayar,
+        print_mode=print_mode,
+        bugun_okutma=bugun_okutma,
+        bugun_giris=bugun_giris,
+        bugun_cikis=bugun_cikis,
+        bugun_satis_adedi=bugun_satis_adedi,
+        urunler=urunler,
+        kategoriler=kategoriler,
+        q=q,
+        kat=kat,
+        durum_f=durum_f,
+        kritik_f=kritik_f,
+        overview_islemler=overview_islemler,
+        hareketler=hareketler,
+        son_girisler=son_girisler,
+        son_cikislar=son_cikislar,
+        son_okutmalar=son_okutmalar,
+        satis_fisleri=satis_fisleri,
+        sayim_oturumlari=sayim_oturumlari,
+        aktif_sayim=aktif_sayim,
+        sayim_kalemleri=sayim_kalemleri,
+        queue_durum=queue_durum,
+        logo_kuyrugu=logo_kuyrugu,
+    )
 
 
 def init_barkod_panel(app):
-    register_barkod_auth_routes(app, get_pg_conn)
-    app.register_blueprint(barkod_panel_bp)
+    _ensure_schema()
+    if "duzgunler_barkod_panel" not in app.blueprints:
+        app.register_blueprint(barkod_panel_bp)
+    q_bp = create_logo_queue_blueprint(get_pg_conn, _ensure_schema, url_prefix=f"{PANEL_PREFIX}/queue-api")
+    if q_bp.name not in app.blueprints:
+        app.register_blueprint(q_bp)
