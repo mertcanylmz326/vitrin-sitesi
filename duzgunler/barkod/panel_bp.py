@@ -120,7 +120,9 @@ def _ensure_schema():
             """
             CREATE TABLE IF NOT EXISTS b2b_sayim_oturumlari (
                 id SERIAL PRIMARY KEY,
-                sayim_no VARCHAR(60) UNIQUE NOT NULL,
+                depo_id INTEGER,
+                baslik VARCHAR(200) NOT NULL DEFAULT 'Sayım Oturumu',
+                sayim_no VARCHAR(60) UNIQUE,
                 aciklama TEXT,
                 durum VARCHAR(40) DEFAULT 'devam_ediyor',
                 baslatan VARCHAR(120) DEFAULT 'Yönetici',
@@ -130,6 +132,15 @@ def _ensure_schema():
             );
             """
         )
+
+        cur.execute("ALTER TABLE b2b_sayim_oturumlari ADD COLUMN IF NOT EXISTS depo_id INTEGER;")
+        cur.execute("ALTER TABLE b2b_sayim_oturumlari ADD COLUMN IF NOT EXISTS baslik VARCHAR(200) DEFAULT 'Sayım Oturumu';")
+        cur.execute("ALTER TABLE b2b_sayim_oturumlari ALTER COLUMN baslik SET DEFAULT 'Sayım Oturumu';")
+        cur.execute("ALTER TABLE b2b_sayim_oturumlari ADD COLUMN IF NOT EXISTS sayim_no VARCHAR(60);")
+        cur.execute("ALTER TABLE b2b_sayim_oturumlari ADD COLUMN IF NOT EXISTS aciklama TEXT;")
+        cur.execute("ALTER TABLE b2b_sayim_oturumlari ADD COLUMN IF NOT EXISTS baslatan VARCHAR(120) DEFAULT 'Yönetici';")
+        cur.execute("ALTER TABLE b2b_sayim_oturumlari ADD COLUMN IF NOT EXISTS onaylayan VARCHAR(120);")
+        cur.execute("ALTER TABLE b2b_sayim_oturumlari ADD COLUMN IF NOT EXISTS tamamlanma_tarihi TIMESTAMP;")
 
         cur.execute(
             """
@@ -637,16 +648,17 @@ def api_sayim_baslat():
     data = request.get_json(silent=True) or {}
     aciklama = (data.get("aciklama") or "").strip()
     sayim_no = f"SYM-{datetime.now().strftime('%y%m%d')}-{''.join(random.choices('ABCDEFGHJKLMNPQRSTUVWXYZ23456789', k=5))}"
+    baslik = aciklama or sayim_no
     conn = get_pg_conn()
     cur = conn.cursor()
     try:
         cur.execute(
             """
-            INSERT INTO b2b_sayim_oturumlari (sayim_no, aciklama, durum, baslatan)
-            VALUES (%s, %s, 'devam_ediyor', %s)
+            INSERT INTO b2b_sayim_oturumlari (sayim_no, baslik, aciklama, durum, baslatan)
+            VALUES (%s, %s, %s, 'devam_ediyor', %s)
             RETURNING id
             """,
-            (sayim_no, aciklama, _current_user()),
+            (sayim_no, baslik, aciklama, _current_user()),
         )
         sid = cur.fetchone()["id"]
         conn.commit()
@@ -749,6 +761,7 @@ def api_sayim_tamamla(sid):
         kalemler = cur.fetchall()
         fark_listesi = []
         kullanici = _current_user()
+        sayim_ref = oturum.get("sayim_no") or oturum.get("baslik") or f"SYM-{sid}"
 
         for k in kalemler:
             cur.execute("SELECT id, stok_adedi FROM b2b_urunler WHERE id = %s FOR UPDATE", (k["urun_id"],))
@@ -768,9 +781,9 @@ def api_sayim_tamamla(sid):
                     sayilan,
                     k["liste_fiyati"],
                     k["barkod"],
-                    oturum["sayim_no"],
+                    sayim_ref,
                     kullanici,
-                    f"Sayım farkı ({oturum['sayim_no']})",
+                    f"Sayım farkı ({sayim_ref})",
                 )
                 fark_listesi.append({
                     "stok_kodu": k["stok_kodu"],
@@ -793,7 +806,7 @@ def api_sayim_tamamla(sid):
             "b2b_sayim_oturumlari",
             sid,
             "SAYIM_FARK_FISI",
-            {"sayim_no": oturum["sayim_no"], "farklar": fark_listesi},
+            {"sayim_no": sayim_ref, "farklar": fark_listesi},
         )
         conn.commit()
         return jsonify({"ok": True, "fark_sayisi": len(fark_listesi)})
@@ -1074,13 +1087,36 @@ def panel_home():
         cur.execute("SELECT * FROM b2b_satis_fisleri ORDER BY id DESC LIMIT 30")
         satis_fisleri = [dict(r) for r in cur.fetchall()]
 
-        cur.execute("SELECT * FROM b2b_sayim_oturumlari ORDER BY id DESC LIMIT 50")
+        cur.execute(
+            """
+            SELECT id, depo_id,
+                   COALESCE(sayim_no, baslik, 'SYM-' || id) AS sayim_no,
+                   baslik, aciklama,
+                   COALESCE(durum, 'devam_ediyor') AS durum,
+                   COALESCE(baslatan, 'Yönetici') AS baslatan,
+                   onaylayan, olusturma_tarihi, tamamlanma_tarihi
+            FROM b2b_sayim_oturumlari
+            ORDER BY id DESC LIMIT 50
+            """
+        )
         sayim_oturumlari = [dict(r) for r in cur.fetchall()]
 
         aktif_sayim = None
         sayim_kalemleri = []
         if sayim_id:
-            cur.execute("SELECT * FROM b2b_sayim_oturumlari WHERE id = %s", (sayim_id,))
+            cur.execute(
+                """
+                SELECT id, depo_id,
+                       COALESCE(sayim_no, baslik, 'SYM-' || id) AS sayim_no,
+                       baslik, aciklama,
+                       COALESCE(durum, 'devam_ediyor') AS durum,
+                       COALESCE(baslatan, 'Yönetici') AS baslatan,
+                       onaylayan, olusturma_tarihi, tamamlanma_tarihi
+                FROM b2b_sayim_oturumlari
+                WHERE id = %s
+                """,
+                (sayim_id,),
+            )
             aktif_sayim = cur.fetchone()
             if aktif_sayim:
                 cur.execute(
